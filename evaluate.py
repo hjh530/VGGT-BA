@@ -141,11 +141,24 @@ def evaluate(pred_se3, gt_se3, label):
     }
 
 
+class Tee:
+    def __init__(self, *files): self.files = files
+    def write(self, s):
+        for f in self.files: f.write(s); f.flush()
+    def flush(self):
+        for f in self.files: f.flush()
+
+
 def main():
     scene = sys.argv[1] if len(sys.argv) > 1 else 'test'
+    out_dir = f'output/{scene}/sparse/0'
+    os.makedirs(out_dir, exist_ok=True)
+    log = open(os.path.join(out_dir, 'results.txt'), 'w')
+    sys.stdout = Tee(sys.__stdout__, log)
+
     gt = load_poses(f'input/{scene}/sparse/1')
     vggt = load_vggt(f'input/{scene}/predictions.npz')
-    ours = load_poses(f'output/{scene}/sparse/0')
+    ours = load_poses(out_dir)
 
     # Match by name
     common = sorted(set(gt) & set(vggt) & set(ours))

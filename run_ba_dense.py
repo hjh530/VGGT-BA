@@ -671,18 +671,17 @@ def main():
 
     for img_id, img_obj in recon.images.items():
         i = img_id - 1
-        cfw = img_obj.cam_from_world
-        qvec = np.array(cfw.rotation)  # [w, x, y, z]
-        tvec = np.array(cfw.translation)  # [x, y, z]
-        R_ba = colmap_utils.qvec2rotmat(qvec)
-        t_ba = tvec.copy()
+        cfw = img_obj.cam_from_world()
+        R_ba = cfw.rotation.matrix()[:3, :3].copy()
+        t_ba = np.array(cfw.translation, dtype=np.float64)
+        qvec_ba = colmap_utils.rotmat2qvec(R_ba.astype(np.float64))
         ba_poses_list.append((R_ba, t_ba))
 
         npts = img_obj.num_points3D
         xys = np.array([img_obj.points2D[j].xy for j in range(npts)], dtype=np.float64) if npts > 0 else np.zeros((0, 2))
         p3d_ids = np.array([img_obj.point3D_ids[j] for j in range(npts)], dtype=np.int64) if npts > 0 else np.zeros(0, dtype=np.int64)
         imgs_final[img_id] = colmap_utils.Image(
-            id=img_id, qvec=qvec, tvec=tvec,
+            id=img_id, qvec=qvec_ba, tvec=t_ba,
             camera_id=img_obj.camera_id, name=img_names[i],
             xys=xys, point3D_ids=p3d_ids)
 

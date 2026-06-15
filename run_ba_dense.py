@@ -696,9 +696,38 @@ def main():
     sel_span = np.linalg.norm(sel_centers.max(0) - sel_centers.min(0))
     print(f"Spatial coverage: {sel_span:.1f} / {all_span:.1f} ({100*sel_span/max(1,all_span):.0f}%)")
 
-    # 11c. Dense depth back-projection ────────────────────────────────────────
+    # 11c. Dense depth back-projection with per-frame scale correction ──────
     sx_orig = cam0_in.width / Wd
     sy_orig = cam0_in.height / Hd
+
+    # Pre-compute per-frame depth scale: compare VGGT depth vs sparse point depth
+    frame_scales = np.ones(N)
+    img_sparse_pts = defaultdict(list)  # img_id -> [(uv_sp, depth_vggt, depth_ba)]
+    for pid, pt3d in pts_final.items():
+        for img_id, p2d_idx in zip(pt3d.image_ids, pt3d.point2D_idxs):
+            i = img_id - 1
+            if i < 0 or i >= N: continue
+            uv = imgs_final[img_id].xys[p2d_idx]
+            # Map from original res to prediction res
+            u_pred = uv[0] / sx_orig
+            v_pred = uv[1] / sy_orig
+            u_i = int(np.clip(u_pred, 0, Wd - 1))
+            v_i = int(np.clip(v_pred, 0, Hd - 1))
+            d_vggt = depth_all[i, v_i, u_i]
+            if d_vggt <= 0: continue
+            # Compute BA depth (distance from camera center along optical axis)
+            R_ba, t_ba = ba_poses_list[i]
+            pt_cam = R_ba @ pt3d.xyz + t_ba
+            d_ba = pt_cam[2]
+            if d_ba <= 0: continue
+            img_sparse_pts[i].append((np.array([u_pred, v_pred]), d_vggt, d_ba))
+
+    for i, items in img_sparse_pts.items():
+        if len(items) < 5: continue
+        ratios = [d_ba / d_vggt for _, d_vggt, d_ba in items]
+        frame_scales[i] = np.median(ratios)
+    n_corrected = sum(1 for s in frame_scales if abs(s - 1.0) > 0.01)
+    print(f"Depth scale correction: {n_corrected}/{N} frames (median scale={np.median(frame_scales):.3f})")
 
     dense_list = []  # (xyz, rgb, img_idx, px_orig, py_orig)
     for idx in tqdm(stable_idx, desc="Dense back-proj"):
@@ -710,8 +739,10 @@ def main():
             [0, fy_g / sy_orig, cy_g / sy_orig],
             [0, 0, 1]
         ])
+        # Apply per-frame depth scale correction
+        depth_corrected = depth_all[idx] * frame_scales[idx]
         pts, colors, px_orig, py_orig = dense_backproject(
-            idx, depth_all[idx], conf_all[idx], K_pred, R_ba, t_ba,
+            idx, depth_corrected, conf_all[idx], K_pred, R_ba, t_ba,
             args.dense_stride, args.dense_conf,
             img_cache, img_dir, img_names, cam0_in.width, cam0_in.height)
         if len(pts) > 0:

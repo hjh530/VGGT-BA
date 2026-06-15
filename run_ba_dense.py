@@ -724,10 +724,13 @@ def main():
 
     for i, items in img_sparse_pts.items():
         if len(items) < 5: continue
-        ratios = [d_ba / d_vggt for _, d_vggt, d_ba in items]
-        frame_scales[i] = np.median(ratios)
+        # Least-squares: min Σ(d_ba - s * d_vggt)² → s = Σ(d_ba * d_vggt) / Σ(d_vggt²)
+        a = sum(d_vggt * d_ba for _, d_vggt, d_ba in items)
+        b = sum(d_vggt * d_vggt for _, d_vggt, d_ba in items)
+        if b > 0:
+            frame_scales[i] = a / b
     n_corrected = sum(1 for s in frame_scales if abs(s - 1.0) > 0.01)
-    print(f"Depth scale correction: {n_corrected}/{N} frames (median scale={np.median(frame_scales):.3f})")
+    print(f"Depth scale correction: {n_corrected}/{N} frames (LS median={np.median(frame_scales):.3f})")
 
     dense_list = []  # (xyz, rgb, img_idx, px_orig, py_orig)
     for idx in tqdm(stable_idx, desc="Dense back-proj"):

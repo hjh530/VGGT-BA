@@ -656,6 +656,7 @@ def main():
 
     # 11a. Write recon to temp, read back as colmap_utils objects ────────────
     tmp_out = os.path.join(tmp, 'ba_output')
+    os.makedirs(tmp_out, exist_ok=True)
     recon.write(tmp_out)
     _, imgs_final, pts_final = colmap_utils.read_model(tmp_out, ext='.bin')
 

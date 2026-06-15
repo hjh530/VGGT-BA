@@ -300,41 +300,6 @@ def compute_pose_deltas(ext_all, ba_poses, img_names):
     return np.array(deltas)
 
 
-# ── Spatially diverse frame selection ───────────────────────────────────────
-
-def select_diverse_frames(deltas, ba_poses, n_select):
-    """Select n_select frames with smallest deltas but spatially diverse.
-
-    Greedy farthest-distance: start from best frame, iteratively add the
-    next-best frame that is farthest from all already-selected frames.
-    """
-    N = len(deltas)
-    centers = np.array([-R.T @ t for R, t in ba_poses])
-
-    # Sort by delta ascending
-    order = np.argsort(deltas)
-
-    if n_select >= N:
-        return order.tolist()
-
-    selected = [order[0]]  # best frame first
-    remaining = set(order[1:])
-
-    while len(selected) < n_select:
-        # Among remaining, pick the one with maximum min-distance to selected
-        best_i = None
-        best_dist = -1.0
-        for i in remaining:
-            min_dist = min(np.linalg.norm(centers[i] - centers[s]) for s in selected)
-            if min_dist > best_dist:
-                best_dist = min_dist
-                best_i = i
-        selected.append(best_i)
-        remaining.remove(best_i)
-
-    return selected
-
-
 # ── Dense back-projection ───────────────────────────────────────────────────
 
 def dense_backproject(img_idx, depth_map, conf_map, K, R, t, stride, conf_thresh,
@@ -678,7 +643,7 @@ def main():
 
     print(f"BA: {len(pts_final)} points, {len(imgs_final)} images")
 
-    # 11b. Select spatially diverse stable frames ─────────────────────────────
+    # 11b. Select most stable frames ──────────────────────────────────────────
     print(f"\n── Dense Back-Projection ──")
     deltas = compute_pose_deltas(ext_all, ba_poses_list, img_names)
     candidates = np.where(deltas <= args.dense_max_delta)[0]
@@ -686,8 +651,7 @@ def main():
         candidates = np.argsort(deltas)[:max(1, int(N * args.dense_ratio))]
         print(f"Warning: no frames with delta ≤ {args.dense_max_delta}, using top {len(candidates)}")
     n_stable = max(1, int(len(candidates) * args.dense_ratio))
-    stable_idx = select_diverse_frames(deltas[candidates], [ba_poses_list[i] for i in candidates], n_stable)
-    stable_idx = candidates[stable_idx]  # map back to original indices
+    stable_idx = candidates[np.argsort(deltas[candidates])[:n_stable]]
     print(f"Candidates (delta ≤ {args.dense_max_delta}): {len(candidates)}/{N}, selected {len(stable_idx)}")
 
     sel_deltas = deltas[stable_idx]

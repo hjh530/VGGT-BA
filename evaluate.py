@@ -151,7 +151,8 @@ class Tee:
 
 def main():
     scene = sys.argv[1] if len(sys.argv) > 1 else 'test'
-    out_dir = f'output/{scene}/sparse/0'
+    sub = sys.argv[2] if len(sys.argv) > 2 else 'sparse'
+    out_dir = f'output/{scene}/{sub}/0'
     os.makedirs(out_dir, exist_ok=True)
     log = open(os.path.join(out_dir, 'results.txt'), 'w')
     sys.stdout = Tee(sys.__stdout__, log)

@@ -113,12 +113,14 @@ def save_plot(gt_centers, pred_centers, pred_aligned, name, out_path, ate_rmse):
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument('--scene', default='test')
+    parser.add_argument('--sub', default='sparse')
     args = parser.parse_args()
     s = args.scene
+    sub = args.sub
 
     gt_poses = load_model(f'input/{s}/sparse/1')
     vggt_poses = load_vggt(f'input/{s}/predictions.npz')
-    ours_poses = load_model(f'output/{s}/sparse/0')
+    ours_poses = load_model(f'output/{s}/{sub}/0')
 
     common = sorted(set(gt_poses) & set(vggt_poses) & set(ours_poses))
     print(f'Matched images: {len(common)}')
@@ -139,7 +141,7 @@ def main():
     so, Ro, to = umeyama_alignment(co, cg)
     co_a = apply_sim3(co, so, Ro, to)
 
-    out = f'output/{s}/sparse/0'
+    out = f'output/{s}/{sub}/0'
     ate_v = np.sqrt(np.mean(np.linalg.norm(cg - cv_a, axis=1)**2))
     ate_o = np.sqrt(np.mean(np.linalg.norm(cg - co_a, axis=1)**2))
 

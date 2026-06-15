@@ -65,48 +65,24 @@ def load_vggt(npz_path):
     return poses
 
 
-def save_plot(gt_centers, pred_centers, pred_aligned, name, out_path, ate_rmse):
-    """4-panel plot: 3D + XY + per-frame ATE + histogram."""
-    colors = np.linspace(0, 1, len(gt_centers))
-    step = max(1, len(gt_centers) // 30)
-    errs = np.linalg.norm(gt_centers - pred_aligned, axis=1)
-    max_idx = int(np.argmax(errs))
+def save_plot(gt_centers, pred_centers, pred_aligned, gt_color, pred_label, pred_color, out_path, ate_rmse):
+    """2-panel plot: 3D + XY, dashed lines, no histograms."""
+    fig = plt.figure(figsize=(24, 10))
 
-    fig = plt.figure(figsize=(20, 10))
+    ax1 = fig.add_subplot(121, projection='3d')
+    ax1.plot(*gt_centers.T, color=gt_color, lw=2, ls=(0, (5, 3)), label='GT')
+    ax1.plot(*pred_aligned.T, color=pred_color, lw=2, ls=(0, (3, 2)), label=pred_label)
+    ax1.set_title(f'3D — {pred_label} vs GT (ATE={ate_rmse:.2f}m)'); ax1.legend(fontsize=10)
 
-    ax1 = fig.add_subplot(221, projection='3d')
-    ax1.plot(*gt_centers.T, color='#1f77b4', lw=2.5, label='GT')
-    ax1.plot(*pred_aligned.T, color='#d62728', lw=2, label=name, alpha=0.8, ls='--')
-    ax1.scatter(*gt_centers.T, c=colors, cmap='Blues', s=12, alpha=0.7)
-    ax1.scatter(*pred_aligned.T, c=colors, cmap='Reds', s=10, alpha=0.6)
-    for i in range(0, len(gt_centers), step):
-        ax1.plot([gt_centers[i,0], pred_aligned[i,0]],
-                 [gt_centers[i,1], pred_aligned[i,1]],
-                 [gt_centers[i,2], pred_aligned[i,2]],
-                 color='gray', alpha=0.15, lw=0.5)
-    ax1.set_title('3D Trajectory'); ax1.legend(fontsize=8)
-
-    ax2 = fig.add_subplot(222)
-    ax2.plot(gt_centers[:,0], gt_centers[:,1], color='#1f77b4', lw=2.5, label='GT')
-    ax2.plot(pred_aligned[:,0], pred_aligned[:,1], color='#d62728', lw=2, label=name, ls='--')
-    ax2.scatter(gt_centers[0,0], gt_centers[0,1], c='green', s=80, marker='o', label='Start', zorder=5)
-    ax2.scatter(gt_centers[-1,0], gt_centers[-1,1], c='purple', s=80, marker='s', label='End', zorder=5)
-    ax2.set_title('Top View (XY)'); ax2.legend(fontsize=8); ax2.grid(alpha=0.3)
+    ax2 = fig.add_subplot(122)
+    ax2.plot(gt_centers[:, 0], gt_centers[:, 1], color=gt_color, lw=2, ls=(0, (5, 3)), label='GT')
+    ax2.plot(pred_aligned[:, 0], pred_aligned[:, 1], color=pred_color, lw=2, ls=(0, (3, 2)), label=pred_label)
+    ax2.scatter(gt_centers[0, 0], gt_centers[0, 1], c='green', s=100, marker='o', label='Start', zorder=5)
+    ax2.scatter(gt_centers[-1, 0], gt_centers[-1, 1], c='purple', s=100, marker='s', label='End', zorder=5)
+    ax2.set_title(f'XY — {pred_label} vs GT (ATE={ate_rmse:.2f}m)'); ax2.legend(fontsize=10); ax2.grid(alpha=0.3)
     ax2.axis('equal')
 
-    ax3 = fig.add_subplot(223)
-    ax3.plot(errs, color='#2ca02c', lw=1.5)
-    ax3.fill_between(range(len(errs)), errs, alpha=0.3, color='#2ca02c')
-    ax3.axhline(errs.mean(), color='red', ls='--', lw=1.5, label=f'Mean: {errs.mean():.2f}m')
-    ax3.set_title(f'ATE per frame (RMSE={ate_rmse:.2f}m)'); ax3.legend(fontsize=8); ax3.grid(alpha=0.3)
-
-    ax4 = fig.add_subplot(224)
-    ax4.hist(errs, bins=30, color='lightgreen', edgecolor='black', alpha=0.7)
-    ax4.axvline(errs.mean(), color='red', ls='--', lw=2, label=f'Mean: {errs.mean():.2f}m')
-    ax4.set_title('Error Distribution'); ax4.legend(fontsize=8); ax4.grid(alpha=0.3, axis='y')
-
-    fig.suptitle(f'GT vs {name} Trajectory (ATE RMSE={ate_rmse:.2f}m)', fontsize=14, fontweight='bold')
-    fig.tight_layout(); fig.savefig(out_path, dpi=200, bbox_inches='tight'); plt.close(fig)
+    fig.tight_layout(); fig.savefig(out_path, dpi=300, bbox_inches='tight'); plt.close(fig)
     print(f'  Saved {out_path}')
 
 
@@ -145,28 +121,28 @@ def main():
     ate_v = np.sqrt(np.mean(np.linalg.norm(cg - cv_a, axis=1)**2))
     ate_o = np.sqrt(np.mean(np.linalg.norm(cg - co_a, axis=1)**2))
 
-    save_plot(cg, cv, cv_a, 'VGGT', f'{out}/traj_gt_vggt.png', ate_v)
-    save_plot(cg, co, co_a, 'Ours', f'{out}/traj_gt_ours.png', ate_o)
+    # GT=red, VGGT=blue, BA=green
+    save_plot(cg, cv, cv_a, '#d62728', 'VGGT', '#1f77b4', f'{out}/traj_gt_vggt.png', ate_v)
+    save_plot(cg, co, co_a, '#d62728', 'Ours', '#2ca02c', f'{out}/traj_gt_ours.png', ate_o)
 
     # 3-way plot
-    fig = plt.figure(figsize=(20, 8))
+    fig = plt.figure(figsize=(24, 10))
     ax1 = fig.add_subplot(121, projection='3d')
-    ax1.plot(*cg.T, color='#1f77b4', lw=2.5, label='GT')
-    ax1.plot(*cv_a.T, color='#d62728', lw=1.5, label='VGGT', alpha=0.7, ls='--')
-    ax1.plot(*co_a.T, color='#2ca02c', lw=2.5, label='Ours')
-    ax1.set_title('3D Trajectory: GT vs VGGT vs Ours'); ax1.legend(fontsize=9)
+    ax1.plot(*cg.T, color='#d62728', lw=2, ls=(0, (5, 3)), label='GT')
+    ax1.plot(*cv_a.T, color='#1f77b4', lw=2, ls=(0, (3, 2)), label='VGGT')
+    ax1.plot(*co_a.T, color='#2ca02c', lw=2, ls='--', label='Ours')
+    ax1.set_title('3D: GT vs VGGT vs Ours'); ax1.legend(fontsize=10)
 
     ax2 = fig.add_subplot(122)
-    ax2.plot(cg[:,0], cg[:,1], color='#1f77b4', lw=2.5, label='GT')
-    ax2.plot(cv_a[:,0], cv_a[:,1], color='#d62728', lw=1.5, label='VGGT', ls='--')
-    ax2.plot(co_a[:,0], co_a[:,1], color='#2ca02c', lw=2.5, label='Ours')
-    ax2.scatter(cg[0,0], cg[0,1], c='green', s=100, marker='o', label='Start', zorder=5)
-    ax2.scatter(cg[-1,0], cg[-1,1], c='purple', s=100, marker='s', label='End', zorder=5)
-    ax2.set_title('Top View (XY)'); ax2.legend(fontsize=9); ax2.grid(alpha=0.3)
+    ax2.plot(cg[:, 0], cg[:, 1], color='#d62728', lw=2, ls=(0, (5, 3)), label='GT')
+    ax2.plot(cv_a[:, 0], cv_a[:, 1], color='#1f77b4', lw=2, ls=(0, (3, 2)), label='VGGT')
+    ax2.plot(co_a[:, 0], co_a[:, 1], color='#2ca02c', lw=2, ls='--', label='Ours')
+    ax2.scatter(cg[0, 0], cg[0, 1], c='green', s=120, marker='o', label='Start', zorder=5)
+    ax2.scatter(cg[-1, 0], cg[-1, 1], c='purple', s=120, marker='s', label='End', zorder=5)
+    ax2.set_title('XY: GT vs VGGT vs Ours'); ax2.legend(fontsize=10); ax2.grid(alpha=0.3)
     ax2.axis('equal')
 
-    fig.suptitle('Camera Trajectory Comparison', fontsize=14, fontweight='bold')
-    fig.tight_layout(); fig.savefig(f'{out}/traj_all.png', dpi=200, bbox_inches='tight'); plt.close(fig)
+    fig.tight_layout(); fig.savefig(f'{out}/traj_all.png', dpi=300, bbox_inches='tight'); plt.close(fig)
     print(f'Saved {out}/traj_all.png')
     print(f'VGGT ATE={ate_v:.2f}m, Ours ATE={ate_o:.2f}m')
 

@@ -417,6 +417,8 @@ def main():
     parser.add_argument("--max_iter", type=int, default=150)
     parser.add_argument("--dense_stride", type=int, default=4,
                         help="Stride for dense depth back-projection (default 4 → 1/16 pixels)")
+    parser.add_argument("--dense_max_delta", type=float, default=0.1,
+                        help="Max pose delta for stable frame selection")
     parser.add_argument("--dense_conf", type=float, default=6.0,
                         help="Confidence threshold for depth back-projection")
     parser.add_argument("--dense_ratio", type=float, default=0.1,
@@ -679,8 +681,14 @@ def main():
     # 11b. Select spatially diverse stable frames ─────────────────────────────
     print(f"\n── Dense Back-Projection ──")
     deltas = compute_pose_deltas(ext_all, ba_poses_list, img_names)
-    n_stable = max(1, int(N * args.dense_ratio))
-    stable_idx = select_diverse_frames(deltas, ba_poses_list, n_stable)
+    candidates = np.where(deltas <= args.dense_max_delta)[0]
+    if len(candidates) == 0:
+        candidates = np.argsort(deltas)[:max(1, int(N * args.dense_ratio))]
+        print(f"Warning: no frames with delta ≤ {args.dense_max_delta}, using top {len(candidates)}")
+    n_stable = max(1, int(len(candidates) * args.dense_ratio))
+    stable_idx = select_diverse_frames(deltas[candidates], [ba_poses_list[i] for i in candidates], n_stable)
+    stable_idx = candidates[stable_idx]  # map back to original indices
+    print(f"Candidates (delta ≤ {args.dense_max_delta}): {len(candidates)}/{N}, selected {len(stable_idx)}")
 
     sel_deltas = deltas[stable_idx]
     print(f"Pose delta: min={deltas.min():.4f} max={deltas.max():.4f} "

@@ -33,10 +33,13 @@ input/<scene_name>/
 ```bash
 conda activate VGGT-GA
 export CUDA_VISIBLE_DEVICES=2
-bash run.sh test          # 或 bash run.sh lib
+bash run.sh test       # 一键: BA → eval → plot
+bash run.sh lib
 ```
 
-参数（可覆盖）:
+`run.sh` 自动完成 BA 优化、定量评估（结果同步保存到 `results.txt`）、轨迹绘制。
+
+参数（可覆盖，修改 `run.sh` 中命令即可）:
 ```
 --tau_aa 1.0     AA/GG 角度过滤阈值 (°)
 --tau_ga 1.0     Air-Ground 角度过滤阈值 (°)
@@ -53,6 +56,7 @@ output/<scene_name>/sparse/0/
 ├── cameras.bin          # 优化后相机内参 (EXIF 分组)
 ├── images.bin           # 优化后相机外参
 ├── points3D.bin         # 优化后 3D 点 (带颜色)
+├── results.txt          # 定量评估结果
 ├── traj_gt_vggt.png     # GT vs VGGT
 ├── traj_gt_ours.png     # GT vs BA
 └── traj_all.png         # 三合一对比
@@ -63,7 +67,7 @@ output/<scene_name>/sparse/0/
 ```bash
 python -u run_ba_dense.py --scene input/<scene>
 ```
-额外输出 `output/<scene>/dense/0/`，在 `points3D.bin` 中包含稀疏 track 点 + 稳定帧深度反投影点。
+输出 `output/<scene>/dense/0/`，`points3D.bin` 包含稀疏 track 点 + 稳定帧深度反投影点。
 
 ## 管线
 

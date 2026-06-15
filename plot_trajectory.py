@@ -122,9 +122,9 @@ def main():
     ate_o = np.sqrt(np.mean(np.linalg.norm(cg - co_a, axis=1)**2))
 
     # GT=red, VGGT=blue, BA=green
-    # GT=red, VGGT=blue, BA=green
-    GT_COLOR = '#d62728'
-    VGGT_COLOR = '#1f77b4'
+    # GT=blue, VGGT=red, BA=green
+    GT_COLOR = '#1f77b4'
+    VGGT_COLOR = '#d62728'
     BA_COLOR = '#2ca02c'
 
     save_plot(cg, cv, cv_a, GT_COLOR, 'VGGT', VGGT_COLOR, f'{out}/traj_gt_vggt.png', ate_v)

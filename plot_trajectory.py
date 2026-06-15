@@ -130,6 +130,12 @@ def main():
     save_plot(cg, cv, cv_a, GT_COLOR, 'VGGT', VGGT_COLOR, f'{out}/traj_gt_vggt.png', ate_v)
     save_plot(cg, co, co_a, GT_COLOR, 'Ours',  BA_COLOR,  f'{out}/traj_gt_ours.png', ate_o)
 
+    # VGGT vs BA (aligned to each other)
+    svb, Rvb, tvb = umeyama_alignment(cv, co)
+    cv_b = apply_sim3(cv, svb, Rvb, tvb)
+    ate_vb = np.sqrt(np.mean(np.linalg.norm(cv_b - co, axis=1)**2))
+    save_plot(co, cv, cv_b, BA_COLOR, 'VGGT', VGGT_COLOR, f'{out}/traj_vggt_ours.png', ate_vb)
+
     # 3-way plot — all dashed
     fig = plt.figure(figsize=(24, 10))
     ax1 = fig.add_subplot(121, projection='3d')

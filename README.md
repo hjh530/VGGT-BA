@@ -33,8 +33,10 @@ input/<scene_name>/
 ```bash
 conda activate VGGT-GA
 export CUDA_VISIBLE_DEVICES=2
-bash run.sh test       # 一键: BA → eval → plot
-bash run.sh lib
+
+bash run.sh test           # 稀疏 BA + eval + plot
+bash run.sh lib            # 稀疏 BA + eval + plot
+bash run.sh test dense     # 稠密 BA (稀疏 track + 深度反投影)
 ```
 
 `run.sh` 自动完成 BA 优化、定量评估（结果同步保存到 `results.txt`）、轨迹绘制。
@@ -51,8 +53,9 @@ o6 图像（orientation=6）自动使用 τ=10°。
 
 ### 3. 输出
 
+稀疏模式 (`output/<scene>/sparse/0/`)，稠密模式 (`output/<scene>/dense/0/`)：
+
 ```
-output/<scene_name>/sparse/0/
 ├── cameras.bin          # 优化后相机内参 (EXIF 分组)
 ├── images.bin           # 优化后相机外参
 ├── points3D.bin         # 优化后 3D 点 (带颜色)
@@ -61,13 +64,6 @@ output/<scene_name>/sparse/0/
 ├── traj_gt_ours.png     # GT vs BA
 └── traj_all.png         # 三合一对比
 ```
-
-### 4. 稠密点云
-
-```bash
-python -u run_ba_dense.py --scene input/<scene>
-```
-输出 `output/<scene>/dense/0/`，`points3D.bin` 包含稀疏 track 点 + 稳定帧深度反投影点。
 
 ## 管线
 

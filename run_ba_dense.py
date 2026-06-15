@@ -654,39 +654,24 @@ def main():
         y = np.clip(int(round(kp_y)), 0, h - 1)
         pt3d.color = img_cache[i][y, x].astype(np.uint8)
 
-    # 11a. Extract BA-optimized poses and build sparse model ─────────────────
-    cam0_in = list(cameras_in.values())[0]
+    # 11a. Write recon to temp, read back as colmap_utils objects ────────────
+    tmp_out = os.path.join(tmp, 'ba_output')
+    recon.write(tmp_out)
+    _, imgs_final, pts_final = colmap_utils.read_model(tmp_out, ext='.bin')
 
     # Cameras (unchanged by BA)
+    cam0_in = list(cameras_in.values())[0]
     cams_final = {}
     for gid, (fx, fy, cx, cy) in group_cams.items():
         cams_final[gid] = colmap_utils.Camera(id=gid, model=cam0_in.model,
                                                width=cam0_in.width, height=cam0_in.height,
                                                params=np.array([fx, fy, cx, cy], dtype=np.float64))
 
-    # Images & sparse points from recon
-    imgs_final = {}
-    pts_final = {}
+    # Extract BA-optimized poses
     ba_poses_list = []
-
-    for img_id, img_obj in recon.images.items():
-        i = img_id - 1
-        cfw = img_obj.cam_from_world()
-        R_ba = cfw.rotation.matrix()[:3, :3].copy()
-        t_ba = np.array(cfw.translation, dtype=np.float64)
-        qvec_ba = colmap_utils.rotmat2qvec(R_ba.astype(np.float64))
-        ba_poses_list.append((R_ba, t_ba))
-
-        npts = img_obj.num_points3D
-        xys = np.array([img_obj.points2D[j].xy for j in range(npts)], dtype=np.float64) if npts > 0 else np.zeros((0, 2))
-        p3d_ids = np.array([img_obj.point3D_ids[j] for j in range(npts)], dtype=np.int64) if npts > 0 else np.zeros(0, dtype=np.int64)
-        imgs_final[img_id] = colmap_utils.Image(
-            id=img_id, qvec=qvec_ba, tvec=t_ba,
-            camera_id=img_obj.camera_id, name=img_names[i],
-            xys=xys, point3D_ids=p3d_ids)
-
-    for pid, pt3d in recon.points3D.items():
-        pts_final[pid] = pt3d  # already colored
+    for i in range(N):
+        img = imgs_final[i + 1]
+        ba_poses_list.append((colmap_utils.qvec2rotmat(img.qvec), np.asarray(img.tvec)))
 
     print(f"BA: {len(pts_final)} points, {len(imgs_final)} images")
 

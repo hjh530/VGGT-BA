@@ -382,7 +382,7 @@ def main():
     parser.add_argument("--max_iter", type=int, default=150)
     parser.add_argument("--dense_stride", type=int, default=4,
                         help="Stride for dense depth back-projection (default 4 → 1/16 pixels)")
-    parser.add_argument("--dense_max_delta", type=float, default=0.1,
+    parser.add_argument("--dense_max_delta", type=float, default=0.5,
                         help="Max pose delta for stable frame selection")
     parser.add_argument("--dense_conf", type=float, default=6.0,
                         help="Confidence threshold for depth back-projection")

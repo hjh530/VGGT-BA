@@ -62,7 +62,8 @@ o6 图像（orientation=6）自动使用 τ=10°。
 ├── results.txt          # 定量评估结果
 ├── traj_gt_vggt.png     # GT vs VGGT
 ├── traj_gt_ours.png     # GT vs BA
-└── traj_all.png         # 三合一对比
+├── traj_vggt_ours.png   # VGGT vs BA
+└── traj_all.png         # GT vs VGGT vs BA
 ```
 
 ## 管线
@@ -113,6 +114,7 @@ VGGT 预测 (poses, depth, intrinsics)
 
 ![test: GT vs VGGT](assets/test_traj_gt_vggt.png)
 ![test: GT vs BA](assets/test_traj_gt_ours.png)
+![test: VGGT vs BA](assets/test_traj_vggt_ours.png)
 ![test: 三合一](assets/test_traj_all.png)
 
 ### lib (201 帧: 123 空中 + 78 地面)
@@ -127,6 +129,7 @@ VGGT 预测 (poses, depth, intrinsics)
 
 ![lib: GT vs VGGT](assets/lib_traj_gt_vggt.png)
 ![lib: GT vs BA](assets/lib_traj_gt_ours.png)
+![lib: VGGT vs BA](assets/lib_traj_vggt_ours.png)
 ![lib: 三合一](assets/lib_traj_all.png)
 
 ## utils 模块

@@ -65,21 +65,21 @@ def load_vggt(npz_path):
     return poses
 
 
-def save_plot(gt_centers, pred_centers, pred_aligned, gt_color, pred_label, pred_color, out_path, ate_rmse):
+def save_plot(gt_centers, pred_centers, pred_aligned, gt_color, gt_label, pred_label, pred_color, out_path, ate_rmse):
     """2-panel plot: 3D + XY, solid lines, no histograms."""
     fig = plt.figure(figsize=(24, 10))
 
     ax1 = fig.add_subplot(121, projection='3d')
-    ax1.plot(*gt_centers.T, color=gt_color, lw=2, label='GT')
+    ax1.plot(*gt_centers.T, color=gt_color, lw=2, label=gt_label)
     ax1.plot(*pred_aligned.T, color=pred_color, lw=2, label=pred_label)
-    ax1.set_title(f'3D — {pred_label} vs GT (ATE={ate_rmse:.2f}m)'); ax1.legend(fontsize=10)
+    ax1.set_title(f'3D — {pred_label} vs {gt_label} (ATE={ate_rmse:.2f}m)'); ax1.legend(fontsize=10)
 
     ax2 = fig.add_subplot(122)
-    ax2.plot(gt_centers[:, 0], gt_centers[:, 1], color=gt_color, lw=2, label='GT')
+    ax2.plot(gt_centers[:, 0], gt_centers[:, 1], color=gt_color, lw=2, label=gt_label)
     ax2.plot(pred_aligned[:, 0], pred_aligned[:, 1], color=pred_color, lw=2, label=pred_label)
     ax2.scatter(gt_centers[0, 0], gt_centers[0, 1], c='green', s=100, marker='o', label='Start', zorder=5)
     ax2.scatter(gt_centers[-1, 0], gt_centers[-1, 1], c='purple', s=100, marker='s', label='End', zorder=5)
-    ax2.set_title(f'XY — {pred_label} vs GT (ATE={ate_rmse:.2f}m)'); ax2.legend(fontsize=10); ax2.grid(alpha=0.3)
+    ax2.set_title(f'XY — {pred_label} vs {gt_label} (ATE={ate_rmse:.2f}m)'); ax2.legend(fontsize=10); ax2.grid(alpha=0.3)
     ax2.axis('equal')
 
     fig.tight_layout(); fig.savefig(out_path, dpi=300, bbox_inches='tight'); plt.close(fig)
@@ -127,14 +127,14 @@ def main():
     VGGT_COLOR = '#d62728'
     BA_COLOR = '#2ca02c'
 
-    save_plot(cg, cv, cv_a, GT_COLOR, 'VGGT', VGGT_COLOR, f'{out}/traj_gt_vggt.png', ate_v)
-    save_plot(cg, co, co_a, GT_COLOR, 'Ours',  BA_COLOR,  f'{out}/traj_gt_ours.png', ate_o)
+    save_plot(cg, cv, cv_a, GT_COLOR, 'GT', 'VGGT', VGGT_COLOR, f'{out}/traj_gt_vggt.png', ate_v)
+    save_plot(cg, co, co_a, GT_COLOR, 'GT', 'Ours',  BA_COLOR,  f'{out}/traj_gt_ours.png', ate_o)
 
     # VGGT vs BA (aligned to each other)
     svb, Rvb, tvb = umeyama_alignment(cv, co)
     cv_b = apply_sim3(cv, svb, Rvb, tvb)
     ate_vb = np.sqrt(np.mean(np.linalg.norm(cv_b - co, axis=1)**2))
-    save_plot(co, cv, cv_b, BA_COLOR, 'VGGT', VGGT_COLOR, f'{out}/traj_vggt_ours.png', ate_vb)
+    save_plot(co, cv, cv_b, BA_COLOR, 'Ours', 'VGGT', VGGT_COLOR, f'{out}/traj_vggt_ours.png', ate_vb)
 
     # 3-way plot — all dashed
     fig = plt.figure(figsize=(24, 10))

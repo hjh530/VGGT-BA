@@ -386,6 +386,8 @@ def main():
                         help="Max pose delta for stable frame selection")
     parser.add_argument("--dense_min_dist", type=float, default=0.0,
                         help="Min distance (m) between selected frames, 0=auto")
+    parser.add_argument("--dense_consistency", type=float, default=0.5,
+                        help="Max distance (m) to nearest sparse point for dense point acceptance")
     parser.add_argument("--dense_conf", type=float, default=6.0,
                         help="Confidence threshold for depth back-projection")
     parser.add_argument("--dense_ratio", type=float, default=0.1,
@@ -716,9 +718,21 @@ def main():
             for k in range(len(pts)):
                 dense_list.append((pts[k], colors[k], idx, px_orig[k], py_orig[k]))
 
-    print(f"Dense points: {len(dense_list):,} from {len(stable_idx)} images")
+    print(f"Dense points before consistency: {len(dense_list):,} from {len(stable_idx)} images")
 
-    # 11d. Merge dense points into model and write ────────────────────────────
+    # 11d. Consistency filter: keep only points near sparse points ────────────
+    if args.dense_consistency > 0 and len(pts_final) > 0:
+        from scipy.spatial import cKDTree
+        sparse_xyz = np.array([pt.xyz for pt in pts_final.values()])
+        tree = cKDTree(sparse_xyz)
+        dense_xyz = np.array([p[0] for p in dense_list])
+        if len(dense_xyz) > 0:
+            dists, _ = tree.query(dense_xyz, k=1)
+            keep = dists <= args.dense_consistency
+            dense_list = [dense_list[i] for i in np.where(keep)[0]]
+        print(f"Dense points after consistency (≤{args.dense_consistency}m): {len(dense_list):,}")
+
+    # 11e. Merge dense points into model and write ────────────────────────────
     max_pt_id = max(pts_final.keys()) if pts_final else 0
     n_sparse = len(pts_final)
 

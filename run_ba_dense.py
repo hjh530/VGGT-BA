@@ -384,6 +384,8 @@ def main():
                         help="Stride for dense depth back-projection (default 4 → 1/16 pixels)")
     parser.add_argument("--dense_max_delta", type=float, default=0.5,
                         help="Max pose delta for stable frame selection")
+    parser.add_argument("--dense_min_dist", type=float, default=0.0,
+                        help="Min distance (m) between selected frames, 0=auto")
     parser.add_argument("--dense_conf", type=float, default=6.0,
                         help="Confidence threshold for depth back-projection")
     parser.add_argument("--dense_ratio", type=float, default=0.1,
@@ -643,16 +645,42 @@ def main():
 
     print(f"BA: {len(pts_final)} points, {len(imgs_final)} images")
 
-    # 11b. Select most stable frames ──────────────────────────────────────────
+    # 11b. Select stable + spatially diverse frames ───────────────────────────
     print(f"\n── Dense Back-Projection ──")
     deltas = compute_pose_deltas(ext_all, ba_poses_list, img_names)
+    centers = np.array([-R.T @ t for R, t in ba_poses_list])
+
+    # Filter by delta
     candidates = np.where(deltas <= args.dense_max_delta)[0]
     if len(candidates) == 0:
         candidates = np.argsort(deltas)[:max(1, int(N * args.dense_ratio))]
         print(f"Warning: no frames with delta ≤ {args.dense_max_delta}, using top {len(candidates)}")
+
+    # Auto min_dist if not set: ensure at least spread across full range
+    if args.dense_min_dist <= 0:
+        all_span = np.linalg.norm(centers.max(0) - centers.min(0))
+        args.dense_min_dist = all_span * 0.05  # 5% of scene span
+
+    # Greedy: sort by delta, skip if too close to already selected
+    order = candidates[np.argsort(deltas[candidates])]
     n_stable = max(1, int(len(candidates) * args.dense_ratio))
-    stable_idx = candidates[np.argsort(deltas[candidates])[:n_stable]]
-    print(f"Candidates (delta ≤ {args.dense_max_delta}): {len(candidates)}/{N}, selected {len(stable_idx)}")
+    selected = []
+    for idx in order:
+        if len(selected) >= n_stable:
+            break
+        if all(np.linalg.norm(centers[idx] - centers[s]) >= args.dense_min_dist for s in selected):
+            selected.append(idx)
+
+    # If not enough, fall back to top-N by delta
+    if len(selected) < n_stable:
+        selected = order[:n_stable].tolist()
+
+    stable_idx = np.array(selected)
+    sel_span = np.linalg.norm(centers[stable_idx].max(0) - centers[stable_idx].min(0))
+    all_span = np.linalg.norm(centers.max(0) - centers.min(0))
+    print(f"Candidates (delta ≤ {args.dense_max_delta}): {len(candidates)}/{N}, "
+          f"selected {len(stable_idx)} (min_dist={args.dense_min_dist:.1f}m, "
+          f"coverage={100*sel_span/max(1,all_span):.0f}%)")
 
     sel_deltas = deltas[stable_idx]
     print(f"Pose delta: min={deltas.min():.4f} max={deltas.max():.4f} "

@@ -2,3 +2,6 @@ compare_xml.py
 eval_split.py
 export_colmap_model.py
 plot_traj_split.py
+run_adam_ba.py
+run_ceres_ba.py
+run_ceres_ba_dense.py

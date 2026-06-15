@@ -131,7 +131,7 @@ def camera_disjoint_uf(obs_pairs, kp_store):
     for ki, kj, _, _ in obs_pairs:
         if union(ki, kj): merged += 1
         else: rejected += 1
-    print(f"UF: merged={merged:,} rejected={rejected:,} ({100 * rejected / max(1, merged + rejected):.1f}%)")
+    print(f"UF: merged={merged:,} rejected={rejected:,} ({100 * merged / max(1, merged + rejected):.1f}% accepted)")
     all_nodes = set()
     for ki, kj, _, _ in obs_pairs: all_nodes.add(ki); all_nodes.add(kj)
     tracks = defaultdict(list)
@@ -152,19 +152,22 @@ def angular_filter(pair_obs, kp_store, K_sp, ext_all, depth_sp, Wsp, Hsp,
     K_inv = np.linalg.inv(K_sp)
     for (ci, cj), items in tqdm(pair_obs.items(), desc="Angular"):
         ki_list, kj_list = zip(*items)
-        is_ga = (is_ground[ci] != is_ground[cj])
-        is_o6 = (img_orient[ci] == 6 or img_orient[cj] == 6)
-        tau = tau_ga if is_ga else (10.0 if is_o6 else tau_aa)
+        n = len(ki_list)
         uvi = np.array([kp_store[ki][1] for ki in ki_list])
         uvj = np.array([kp_store[kj][1] for kj in kj_list])
-        n = len(ki_list)
         ui, vi = np.round(uvi[:, 0]).astype(int), np.round(uvi[:, 1]).astype(int)
         uj, vj = np.round(uvj[:, 0]).astype(int), np.round(uvj[:, 1]).astype(int)
         valid = (ui >= 0) & (ui < Wsp) & (vi >= 0) & (vi < Hsp) & (uj >= 0) & (uj < Wsp) & (vj >= 0) & (vj < Hsp)
+        if valid.any():
+            di, dj = depth_sp[ci, vi, ui], depth_sp[cj, vj, uj]
+            valid &= (di > 0) & (dj > 0)
         if not valid.any(): continue
-        di, dj = depth_sp[ci, vi, ui], depth_sp[cj, vj, uj]
-        valid &= (di > 0) & (dj > 0)
-        if not valid.any(): continue
+
+        is_ga = (is_ground[ci] != is_ground[cj])
+        is_o6 = (img_orient[ci] == 6 or img_orient[cj] == 6)
+        if is_o6: tau = 10.0
+        elif is_ga: tau = tau_ga
+        else: tau = tau_aa
         Ri, Rj = ext_all[ci, :3, :3], ext_all[cj, :3, :3]
         ti, tj = ext_all[ci, :3, 3], ext_all[cj, :3, 3]
         cam_i, cam_j = -Ri.T @ ti, -Rj.T @ tj
@@ -183,10 +186,10 @@ def angular_filter(pair_obs, kp_store, K_sp, ext_all, depth_sp, Wsp, Hsp,
         r_obs2 /= np.linalg.norm(r_obs2, axis=1, keepdims=True)
         err_bwd = np.arccos(np.clip(np.sum(r_proj2 * r_obs2, axis=1), -1, 1)) * 180 / np.pi
         inlier = valid & (np.maximum(err_fwd, err_bwd) <= tau)
-        if is_ga:
-            stats['ga_total'] += n; stats['ga_pass'] += inlier.sum()
-        elif is_o6:
+        if is_o6:
             stats['o6_kept'] += inlier.sum()
+        elif is_ga:
+            stats['ga_total'] += n; stats['ga_pass'] += inlier.sum()
         elif is_ground[ci]:  # both ground
             stats['gg_total'] += n; stats['gg_pass'] += inlier.sum()
         else:  # both air
@@ -197,7 +200,7 @@ def angular_filter(pair_obs, kp_store, K_sp, ext_all, depth_sp, Wsp, Hsp,
           f"({100 * stats['aa_pass'] / max(1, stats['aa_total']):.1f}%)")
     print(f"  GG (τ={tau_aa}°): {stats['gg_total']:,} → {stats['gg_pass']:,} "
           f"({100 * stats['gg_pass'] / max(1, stats['gg_total']):.1f}%)")
-    print(f"  GA (τ={tau_ga}°): {stats['ga_total']:,} → {stats['ga_pass']:,} "
+    print(f"  Air-Ground (τ={tau_ga}°): {stats['ga_total']:,} → {stats['ga_pass']:,} "
           f"({100 * stats['ga_pass'] / max(1, stats['ga_total']):.1f}%)")
     print(f"  o6 (τ=10°): kept {stats['o6_kept']:,}")
     return obs_pairs
@@ -304,9 +307,9 @@ def main():
     parser.add_argument("--scene", default="input/lib")
     parser.add_argument("--sp_res", type=int, default=1600)
     parser.add_argument("--tau_aa", type=float, default=1.0, help="Angular filter for same-type pairs (°)")
-    parser.add_argument("--tau_ga", type=float, default=10.0, help="Angular filter for air-ground pairs (°)")
+    parser.add_argument("--tau_ga", type=float, default=1.0, help="Angular filter for air-ground pairs (°)")
     parser.add_argument("--topk", type=int, default=500)
-    parser.add_argument("--max_iter", type=int, default=100)
+    parser.add_argument("--max_iter", type=int, default=150)
     args = parser.parse_args()
 
     try: sys.stdout.reconfigure(line_buffering=True)
@@ -425,10 +428,18 @@ def main():
     # 6. RANSAC ────────────────────────────────────────────────────────────────
     out_dir = f'output/{Path(scene).name}/sparse/0'
     os.makedirs(out_dir, exist_ok=True)
-    export_db(os.path.join(out_dir, 'database.db'), sp_kp, raw_match_data, cameras_in,
+    # Split pairs: AA/GG go through RANSAC, GA bypasses RANSAC
+    raw_aa_gg = {}; raw_ga = {}
+    for (ci, cj), pr in raw_match_data.items():
+        if is_ground[ci] != is_ground[cj]: raw_ga[(ci, cj)] = pr
+        else: raw_aa_gg[(ci, cj)] = pr
+
+    db_path = os.path.join(out_dir, 'database.db')
+    export_db(db_path, sp_kp, raw_aa_gg, cameras_in,
               Wsp, Hsp, N, img_names, str(img_dir), group_ids, group_cams)
 
-    db_r = sqlite3.connect(os.path.join(out_dir, 'database.db'))
+    # RANSAC inliers from AA/GG
+    db_r = sqlite3.connect(db_path)
     ransac_matches = []; MAX_IMG_ID = 2147483647
     for pair_id, rows, cols, blob in db_r.execute('SELECT pair_id, rows, cols, data FROM two_view_geometries'):
         if blob is None or rows == 0: continue
@@ -440,7 +451,33 @@ def main():
             if (ci, ki_r) in dedup_map and (cj, kj_r) in dedup_map:
                 ransac_matches.append((dedup_map[(ci, ki_r)], dedup_map[(cj, kj_r)], ci, cj))
     db_r.close()
+
+    # GA: use raw LG matches directly (no RANSAC)
+    ga_raw_count = 0
+    for (ci, cj), pr in raw_ga.items():
+        for k in range(len(pr)):
+            ki_r, kj_r = int(pr[k, 0]), int(pr[k, 1])
+            if (ci, ki_r) in dedup_map and (cj, kj_r) in dedup_map:
+                ransac_matches.append((dedup_map[(ci, ki_r)], dedup_map[(cj, kj_r)], ci, cj))
+                ga_raw_count += 1
+
+    # Stats
+    raw_aa = raw_gg = raw_ga_n = 0
+    for (ci, cj), raw in raw_match_data.items():
+        is_ga = (is_ground[ci] != is_ground[cj])
+        if is_ga: raw_ga_n += len(raw)
+        elif is_ground[ci]: raw_gg += len(raw)
+        else: raw_aa += len(raw)
+    ran_aa = ran_gg = 0
+    for _, _, ci, cj in ransac_matches:
+        is_ga = (is_ground[ci] != is_ground[cj])
+        if not is_ga:
+            if is_ground[ci]: ran_gg += 1
+            else: ran_aa += 1
     print(f"RANSAC inliers: {len(ransac_matches):,}")
+    print(f"  AA: {raw_aa:,} → {ran_aa:,} ({100*ran_aa/max(1,raw_aa):.1f}%)")
+    print(f"  GG: {raw_gg:,} → {ran_gg:,} ({100*ran_gg/max(1,raw_gg):.1f}%)")
+    print(f"  Air-Ground: {raw_ga_n:,} → {ga_raw_count:,} (no RANSAC, direct LG)")
 
     # 7. Angular filter ───────────────────────────────────────────────────────
     pair_obs = defaultdict(list)

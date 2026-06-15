@@ -156,7 +156,7 @@ def main():
     ours_se3 = to_se3_array(ours, common)
 
     rv = evaluate(vggt_se3, gt_se3, 'VGGT')
-    ro = evaluate(ours_se3, gt_se3, 'GA Optimized')
+    ro = evaluate(ours_se3, gt_se3, 'BA Optimized')
 
     print(f'\n{"="*50}')
     print(f'  Improvement Summary')

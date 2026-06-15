@@ -67,17 +67,16 @@ def load_vggt(npz_path):
 
 def save_plot(gt_centers, pred_centers, pred_aligned, gt_color, pred_label, pred_color, out_path, ate_rmse):
     """2-panel plot: 3D + XY, solid lines, no histograms."""
-    plt.rcParams.update({'font.size': 12, 'axes.titlesize': 14, 'axes.labelsize': 12})
     fig = plt.figure(figsize=(24, 10))
 
     ax1 = fig.add_subplot(121, projection='3d')
-    ax1.plot(*gt_centers.T, color=gt_color, lw=2.5, label='GT')
-    ax1.plot(*pred_aligned.T, color=pred_color, lw=2.5, label=pred_label)
-    ax1.set_title(f'3D — {pred_label} vs GT (ATE={ate_rmse:.2f}m)'); ax1.legend(fontsize=11)
+    ax1.plot(*gt_centers.T, color=gt_color, lw=2, label='GT')
+    ax1.plot(*pred_aligned.T, color=pred_color, lw=2, label=pred_label)
+    ax1.set_title(f'3D — {pred_label} vs GT (ATE={ate_rmse:.2f}m)'); ax1.legend(fontsize=10)
 
     ax2 = fig.add_subplot(122)
-    ax2.plot(gt_centers[:, 0], gt_centers[:, 1], color=gt_color, lw=2.5, label='GT')
-    ax2.plot(pred_aligned[:, 0], pred_aligned[:, 1], color=pred_color, lw=2.5, label=pred_label)
+    ax2.plot(gt_centers[:, 0], gt_centers[:, 1], color=gt_color, lw=2, label='GT')
+    ax2.plot(pred_aligned[:, 0], pred_aligned[:, 1], color=pred_color, lw=2, label=pred_label)
     ax2.scatter(gt_centers[0, 0], gt_centers[0, 1], c='green', s=100, marker='o', label='Start', zorder=5)
     ax2.scatter(gt_centers[-1, 0], gt_centers[-1, 1], c='purple', s=100, marker='s', label='End', zorder=5)
     ax2.set_title(f'XY — {pred_label} vs GT (ATE={ate_rmse:.2f}m)'); ax2.legend(fontsize=10); ax2.grid(alpha=0.3)
@@ -123,27 +122,26 @@ def main():
     ate_o = np.sqrt(np.mean(np.linalg.norm(cg - co_a, axis=1)**2))
 
     # GT=red, VGGT=blue, BA=green
-    # Scientific palette: GT=red, VGGT=blue, BA=green
-    GT_COLOR = '#CC3311'
-    VGGT_COLOR = '#0077BB'
-    BA_COLOR = '#009988'
+    # GT=red, VGGT=blue, BA=green
+    GT_COLOR = '#d62728'
+    VGGT_COLOR = '#1f77b4'
+    BA_COLOR = '#2ca02c'
 
     save_plot(cg, cv, cv_a, GT_COLOR, 'VGGT', VGGT_COLOR, f'{out}/traj_gt_vggt.png', ate_v)
     save_plot(cg, co, co_a, GT_COLOR, 'Ours',  BA_COLOR,  f'{out}/traj_gt_ours.png', ate_o)
 
-    # 3-way plot
-    plt.rcParams.update({'font.size': 12, 'axes.titlesize': 14, 'axes.labelsize': 12})
+    # 3-way plot — all dashed
     fig = plt.figure(figsize=(24, 10))
     ax1 = fig.add_subplot(121, projection='3d')
-    ax1.plot(*cg.T, color=GT_COLOR, lw=2.5, ls=(0, (5, 3)), label='GT')
-    ax1.plot(*cv_a.T, color=VGGT_COLOR, lw=2.5, ls=(0, (3, 2)), label='VGGT')
-    ax1.plot(*co_a.T, color=BA_COLOR, lw=2.5, ls='--', label='Ours')
-    ax1.set_title('3D: GT vs VGGT vs Ours'); ax1.legend(fontsize=11)
+    ax1.plot(*cg.T, color=GT_COLOR, lw=2, ls=(0, (5, 3)), label='GT')
+    ax1.plot(*cv_a.T, color=VGGT_COLOR, lw=2, ls=(0, (3, 2)), label='VGGT')
+    ax1.plot(*co_a.T, color=BA_COLOR, lw=2, ls='--', label='Ours')
+    ax1.set_title('3D: GT vs VGGT vs Ours'); ax1.legend(fontsize=10)
 
     ax2 = fig.add_subplot(122)
-    ax2.plot(cg[:, 0], cg[:, 1], color=GT_COLOR, lw=2.5, ls=(0, (5, 3)), label='GT')
-    ax2.plot(cv_a[:, 0], cv_a[:, 1], color=VGGT_COLOR, lw=2.5, ls=(0, (3, 2)), label='VGGT')
-    ax2.plot(co_a[:, 0], co_a[:, 1], color=BA_COLOR, lw=2.5, ls='--', label='Ours')
+    ax2.plot(cg[:, 0], cg[:, 1], color=GT_COLOR, lw=2, ls=(0, (5, 3)), label='GT')
+    ax2.plot(cv_a[:, 0], cv_a[:, 1], color=VGGT_COLOR, lw=2, ls=(0, (3, 2)), label='VGGT')
+    ax2.plot(co_a[:, 0], co_a[:, 1], color=BA_COLOR, lw=2, ls='--', label='Ours')
     ax2.scatter(cg[0, 0], cg[0, 1], c='green', s=120, marker='o', label='Start', zorder=5)
     ax2.scatter(cg[-1, 0], cg[-1, 1], c='purple', s=120, marker='s', label='End', zorder=5)
     ax2.set_title('XY: GT vs VGGT vs Ours'); ax2.legend(fontsize=10); ax2.grid(alpha=0.3)

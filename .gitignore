@@ -5,3 +5,5 @@ plot_traj_split.py
 run_adam_ba.py
 run_ceres_ba.py
 run_ceres_ba_dense.py
+3DGS/gaussian-splatting/
+__pycache__/

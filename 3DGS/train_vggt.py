@@ -262,6 +262,47 @@ def training(dataset, opt, pipe, testing_iterations, saving_iterations,
                 torch.save((gaussians.capture(), iteration),
                           scene.model_path + "/chkpnt" + str(iteration) + ".pth")
 
+    # ── Save optimized poses ──
+    if camera_opt is not None:
+        save_optimized_poses(scene, camera_opt, dataset.model_path)
+
+
+def save_optimized_poses(scene, camera_opt, output_dir):
+    """Extract BA-initial + optimized delta → final poses, save as COLMAP .bin."""
+    import utils.colmap as colmap_utils
+
+    all_cameras = scene.getTrainCameras() + scene.getTestCameras()
+    c2w_initial = torch.stack([
+        torch.linalg.inv(torch.tensor(c.world_view_transform.T, device="cuda"))
+        for c in all_cameras
+    ])
+
+    with torch.no_grad():
+        ids = torch.arange(len(all_cameras), device="cuda")
+        c2w_opt = camera_opt(c2w_initial, ids)
+
+    c2w_opt = c2w_opt.cpu().numpy()
+
+    # Write as COLMAP images.bin
+    import numpy as np
+    images_out = {}
+    for i, cam in enumerate(all_cameras):
+        R = c2w_opt[i, :3, :3].astype(np.float64)
+        t = c2w_opt[i, :3, 3].astype(np.float64)
+        qvec = colmap_utils.rotmat2qvec(R)
+        # Get camera id from scene
+        cam_id = getattr(cam, 'camera_id', 1)
+        images_out[i + 1] = colmap_utils.Image(
+            id=i + 1, qvec=qvec, tvec=t,
+            camera_id=cam_id,
+            name=getattr(cam, 'image_name', f'{i:04d}'),
+            xys=np.zeros((0, 2), dtype=np.float64),
+            point3D_ids=np.zeros(0, dtype=np.int64),
+        )
+
+    colmap_utils.write_images_binary(images_out, os.path.join(output_dir, 'images_opt.bin'))
+    print(f"Saved optimized poses to {output_dir}/images_opt.bin ({len(images_out)} cameras)")
+
 
 def prepare_output_and_logger(args):
     if not args.model_path:

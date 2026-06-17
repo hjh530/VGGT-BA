@@ -40,19 +40,13 @@ def _multinomial_sample(weights: Tensor, n: int, replacement: bool = True) -> Te
     return torch.from_numpy(idxs).to(weights.device)
 
 
-def compute_relocation(opacities, scales, ratios, binoms):
+def compute_relocation(opacities, scales, ratios):
     """Compute new opacities and scales for relocated/added Gaussians.
-    Based on MCMC relocation algorithm.
+    Eq. (9) from MCMC paper: new_opacity = 1 - (1 - old_opacity)^(1/ratio)
     """
     eps = torch.finfo(torch.float32).eps
-    K = (ratios + 1).clamp(max=binoms.shape[0] - 1).long()
-    N = binoms[K, 1].float()  # binom(K, 1) = K
-
-    # Eq. (9): compute new opacity
-    new_opacities = 1 - (1 - opacities) ** (1 / K.float())
+    new_opacities = 1 - (1 - opacities) ** (1.0 / ratios.float().clamp(min=1))
     new_opacities = new_opacities.clamp(min=0.005, max=1.0 - eps)
-
-    # Scale adjustment
     new_scales = scales.clone()
     return new_opacities, new_scales
 
@@ -142,14 +136,13 @@ class MCMCController:
             opacities=opacities[sampled_idx],
             scales=torch.exp(params["scales"])[sampled_idx],
             ratios=ratio[sampled_idx] + 1,
-            binoms=self.binoms,
         )
 
         def param_fn(name, p):
             if name == "opacities":
-                p[sampled_idx] = torch.logit(new_opacities)
+                p[sampled_idx] = torch.logit(new_opacities.view(-1, 1))
             elif name == "scales":
-                p[sampled_idx] = torch.log(new_scales)
+                p[sampled_idx] = torch.log(new_scales.view(-1, 3))
             p[dead_idx] = p[sampled_idx]
             return torch.nn.Parameter(p, requires_grad=p.requires_grad)
 
@@ -177,14 +170,13 @@ class MCMCController:
             opacities=opacities[sampled_idx],
             scales=torch.exp(params["scales"])[sampled_idx],
             ratios=ratio[sampled_idx] + 1,
-            binoms=self.binoms,
         )
 
         def param_fn(name, p):
             if name == "opacities":
-                p[sampled_idx] = torch.logit(new_opacities)
+                p[sampled_idx] = torch.logit(new_opacities.view(-1, 1))
             elif name == "scales":
-                p[sampled_idx] = torch.log(new_scales)
+                p[sampled_idx] = torch.log(new_scales.view(-1, 3))
             p_new = torch.cat([p, p[sampled_idx]])
             return torch.nn.Parameter(p_new, requires_grad=p.requires_grad)
 

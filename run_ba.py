@@ -361,8 +361,8 @@ def main():
     from lightglue.superpoint import SuperPoint as HLOC_SP
     from lightglue.models.matchers.lightglue import LightGlue as HLOC_LG
     ckpt = 'weights/sp_lg_100h.ckpt'
-    sp = HLOC_SP({'max_num_keypoints': 8192, 'force_num_keypoints': True,
-                  'detection_threshold': 0.0, 'nms_radius': 3, 'trainable': False}).eval().to(device)
+    sp = HLOC_SP({'max_num_keypoints': 8192, 'force_num_keypoints': False,
+                  'detection_threshold': 0.005, 'nms_radius': 3, 'trainable': False}).eval().to(device)
     sd = torch.load(ckpt, map_location='cpu', weights_only=False)
     if 'state_dict' in sd: sd = sd['state_dict']
     for k in list(sd.keys()):
@@ -514,6 +514,17 @@ def main():
     colmap_utils.write_points3D_binary(pts_out, os.path.join(model_in, 'points3D.bin'))
 
     recon = pycolmap.Reconstruction(); recon.read_binary(model_in)
+
+    # Filter images with too few observations (likely outliers)
+    n_before = recon.num_reg_images()
+    low_obs = [img_id for img_id in recon.reg_image_ids()
+               if recon.image(img_id).num_points3D < 50]
+    if low_obs:
+        for img_id in low_obs:
+            recon.deregister_frame(img_id)
+        print(f"Removed {len(low_obs)} frames with <50 obs "
+              f"({n_before}→{recon.num_reg_images()} images)")
+
     opts = pycolmap.BundleAdjustmentOptions()
     opts.ceres.solver_options.max_num_iterations = args.max_iter
     opts.ceres.solver_options.function_tolerance = 1e-6

@@ -375,7 +375,7 @@ def evaluate_ate(out_dir, ext_all, img_names, scene):
 def main():
     parser = argparse.ArgumentParser(description="VGGT-BA Dense: BA + dense point cloud from stable poses")
     parser.add_argument("--scene", default="input/lib")
-    parser.add_argument("--sp_res", type=int, default=1600)
+    parser.add_argument("--sp_res", type=int, default=1600, help="Feature long-edge limit, downscale only")
     parser.add_argument("--tau_aa", type=float, default=1.0, help="Angular filter for same-type pairs (°)")
     parser.add_argument("--tau_ga", type=float, default=1.0, help="Angular filter for air-ground pairs (°)")
     parser.add_argument("--topk", type=int, default=500)
@@ -402,7 +402,9 @@ def main():
     scene = args.scene
 
     # 1. Load data ─────────────────────────────────────────────────────────────
-    npz_path = list(Path(scene).glob('*.npz'))[0]
+    npz_path = Path(scene) / 'predictions.npz'
+    if not npz_path.is_file():
+        npz_path = next(Path(scene).glob('*.npz'))
     d = np.load(str(npz_path))
     depth_all = d['depth'][0, ..., 0]; conf_all = d['depth_conf'][0]
     ext_all = d['extrinsics'][0]; K_all = d['intrinsics'][0]
@@ -419,12 +421,11 @@ def main():
     group_ids, group_cams = group_cameras_by_exif(img_names, img_dir, K_all, Wd, Hd, cam0)
 
     # 2. SP load ───────────────────────────────────────────────────────────────
-    sys.path.insert(0, '/mnt/hdd1/hjh/vggt-omega')
-    from vggt_omega.utils.load_fn import load_and_preprocess_images
+    from utils.feature_images import load_feature_images
     from PIL import Image as PILImage
     SP_RES = args.sp_res
     image_paths = [str(img_dir / name) for name in img_names]
-    imgs_tensor = load_and_preprocess_images(image_paths, image_resolution=SP_RES, mode="max_size", patch_size=16)
+    imgs_tensor = load_feature_images(image_paths, SP_RES)
     _, _, Hsp, Wsp = imgs_tensor.shape
     imgs_sp = [imgs_tensor[i].mean(dim=0, keepdim=True).unsqueeze(0).float() for i in range(N)]
     del imgs_tensor
@@ -487,7 +488,9 @@ def main():
 
     # 5. LG matching ──────────────────────────────────────────────────────────
     from utils.pairs import generate_pairs
-    pairs = generate_pairs(img_names, ext_all)
+    pairs = generate_pairs(img_names, ext_all,
+                           intrinsics=K_all, depth=depth_all,
+                           depth_conf=conf_all)
     raw_match_data = {}
     for ci, cj in tqdm(pairs, desc="Match"):
         with torch.no_grad():

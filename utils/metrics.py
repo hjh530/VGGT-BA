@@ -1,6 +1,22 @@
 """Quantitative VGGT-X style AUC metrics — with proper Umeyama pre-alignment."""
+from pathlib import Path
 import torch, numpy as np
 import utils.colmap as colmap_utils
+
+
+def load_vggt(npz_path):
+    """Use the same image order as BA, including PNG and subsampled sequences."""
+    with np.load(npz_path) as predictions:
+        ext = predictions['extrinsics'][0]
+        if 'image_names' in predictions:
+            names = [str(name) for name in predictions['image_names']]
+        else:
+            # Older predictions only specified a directory of sorted JPEGs.
+            images = Path(npz_path).parent / 'images'
+            names = sorted(p.name for p in images.glob('*.[jJ][pP][gG]'))
+    if len(names) != len(ext) or len(set(names)) != len(names):
+        raise ValueError('Expected one unique image name per predicted pose')
+    return {name: (pose[:3, :3], pose[:3, 3]) for name, pose in zip(names, ext)}
 
 
 def read_se3(path):

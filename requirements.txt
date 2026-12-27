@@ -4,6 +4,7 @@ pycolmap
 roma
 kornia
 tqdm
-pillow
+pillow>=9.1
+omegaconf
 matplotlib
 scipy

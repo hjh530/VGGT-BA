@@ -1,6 +1,6 @@
 """3D trajectory comparison: GT vs VGGT vs Ours, adapted from compare_colmap_trajectories."""
 import argparse, os, sys, numpy as np
-from pathlib import Path
+from utils.metrics import load_vggt
 import matplotlib; matplotlib.use('Agg')
 import matplotlib.pyplot as plt
 import utils.colmap as colmap_utils
@@ -51,18 +51,6 @@ def load_model(path):
                 cfw = r.image(img_id).cam_from_world()
                 poses[r.image(img_id).name] = (cfw.rotation.matrix(), cfw.translation)
         return poses
-
-
-def load_vggt(npz_path):
-    d = np.load(npz_path); ext = d['extrinsics'][0]
-    # Need names — read from images directory
-    img_dir = Path(npz_path).parent / 'images'
-    names = sorted([p.name for p in img_dir.glob("*.[jJ][pP][gG]")])
-    poses = {}
-    for i, name in enumerate(names):
-        if i < len(ext):
-            poses[name] = (ext[i, :3, :3], ext[i, :3, 3])
-    return poses
 
 
 def save_plot(gt_centers, pred_centers, pred_aligned, gt_color, gt_label, pred_label, pred_color, out_path, ate_rmse):

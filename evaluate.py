@@ -1,8 +1,7 @@
 """Evaluate COLMAP model against GT: ATE, RRE, RTE, RRA, RTA, AUC.
 Uses name-matching + Umeyama Sim(3) alignment (same as compare_colmap_trajectories)."""
 import numpy as np, torch, sys, os
-from pathlib import Path
-from utils.metrics import compute_metrics
+from utils.metrics import compute_metrics, load_vggt
 import pycolmap, utils.colmap as colmap_utils
 
 
@@ -64,18 +63,6 @@ def load_poses(path):
         if r.exists_image(img_id) and r.image(img_id).has_pose:
             cfw = r.image(img_id).cam_from_world()
             poses[r.image(img_id).name] = (cfw.rotation.matrix(), cfw.translation)
-    return poses
-
-
-def load_vggt(npz_path):
-    """Load VGGT poses keyed by image name (matched from images directory)."""
-    d = np.load(npz_path); ext = d['extrinsics'][0]
-    img_dir = Path(npz_path).parent / 'images'
-    names = sorted([p.name for p in img_dir.glob('*.[jJ][pP][gG]')])
-    poses = {}
-    for i, name in enumerate(names):
-        if i < len(ext):
-            poses[name] = (ext[i, :3, :3], ext[i, :3, 3])
     return poses
 
 

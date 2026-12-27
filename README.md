@@ -8,11 +8,7 @@ VGGT 预测位姿 + 深度的全局 Bundle Adjustment 优化。
 conda create -n VGGT-GA python=3.10 -y
 conda activate VGGT-GA
 conda install -c pytorch pytorch torchvision -y
-pip install numpy pycolmap roma kornia tqdm pillow matplotlib scipy
-
-# 依赖 vggt-omega 图像加载模块
-git clone https://github.com/Linketic/vggt-omega.git /path/to/vggt-omega
-# 修改 run_ba.py 中路径: sys.path.insert(0, '/path/to/vggt-omega')
+python -m pip install -r requirements.txt
 ```
 
 ## 使用方法
@@ -22,7 +18,7 @@ git clone https://github.com/Linketic/vggt-omega.git /path/to/vggt-omega
 ```
 input/<scene_name>/
 ├── images/              # 原始图像
-├── predictions.npz      # VGGT 预测 (depth, extrinsics, intrinsics)
+├── predictions.npz      # 含 depth、depth_conf、extrinsics、intrinsics、image_names
 └── sparse/
     ├── 0/               # COLMAP 模型 (相机模型、原始分辨率)
     └── 1/               # GT 位姿 (评估用)
@@ -32,31 +28,88 @@ input/<scene_name>/
 
 ```bash
 conda activate VGGT-GA
-export CUDA_VISIBLE_DEVICES=2
+export CUDA_VISIBLE_DEVICES=0
 
-bash run.sh test           # 稀疏 BA + eval + plot
 bash run.sh lib            # 稀疏 BA + eval + plot
-bash run.sh test dense     # 稠密 BA (稀疏 track + 深度反投影)
+bash run.sh lib dense      # 稠密 BA (稀疏 track + 深度反投影)
 ```
 
-`run.sh` 自动完成 BA 优化、定量评估（结果同步保存到 `results.txt`）、轨迹绘制。
+`run.sh` 依次运行 BA、定量评估和轨迹绘制。默认 SuperPoint + LightGlue 权重
+`weights/sp_lg_100h.ckpt` 随仓库提供。
 
-参数（可覆盖，修改 `run.sh` 中命令即可）:
+`--sp_res` 控制特征提取的长边上限，默认 1600 像素。长边超过上限时等比例缩小，
+其余图像保持原始像素。TUM 以 640 × 480、EuRoC 以 752 × 480 提取。
+稀疏入口要求各图原始尺寸相同，宽高比介于 0.5 和 2 之间，EXIF 方向为正常或未设置。
+图像、深度与相机内参需使用一致的像素坐标系。匹配数据库保存原图坐标。
+
+稀疏入口默认按相机组使用预测内参的中位数。需要固定标定内参时，
+`--intrinsics_model` 按图像名读取 COLMAP 二进制模型中的 PINHOLE 内参，
+要求同组参数一致且与原图尺寸相符。选对、几何验证、角度过滤、三维初始化和 BA
+均使用同一组内参，按各阶段分辨率换算。该选项只读取标定参数，初始位姿来自预测文件。
+
+```bash
+python run_ba.py --scene input/lib --intrinsics_model input/lib/sparse/1 \
+  --output output/lib_fixed_k
+```
+
+上例使用 GT 标定，评估时应注明这一条件。若只比较位姿，可加 `--skip_point_coloring`。
+稠密入口保留独立的深度置信度阈值 `--dense_conf 6.0`。对置信度恒为 1 的输入，可设
+`--dense_conf 0` 以启用有效深度的反投影。
+
+### 可选匹配前端 RaCo + DeDoDe-G + LoMa-R
+
+稀疏入口默认使用 SuperPoint + LightGlue。选择 `--features raco-dedode-loma-r` 时，
+RaCo 最多检测 16,384 个候选点，按短边 32 格划分网格，每格按分数排序，轮流选取最多
+8,192 个点。LoMa-R 内置的 DeDoDe-G 为这些点计算 256 维描述符，再由 LoMa-R 匹配。
+描述符网络在右边和下边补齐 14 像素的 ViT 网格，匹配和内参换算仍使用补边前的尺寸。
+
+以下步骤在项目根目录执行一次。使用 Python 3.10 及以上版本和与 PyTorch 配套的 torchvision。
+已验证的组合为 PyTorch 2.4.0、torchvision 0.19.0、kornia 0.8.2、einops 0.8.2。
+代码直接导入两个固定版本的源码。
+
+```bash
+python -m pip install 'einops>=0.8.1' opencv-python
+git clone https://github.com/cvg/RaCo.git third_party/raco_aliked_lightglue/RaCo
+git -C third_party/raco_aliked_lightglue/RaCo checkout 35790eb48074ed14839d0fb496b8806caa4e766b
+git clone https://github.com/davnords/LoMa.git third_party/LoMa
+git -C third_party/LoMa checkout 415caedde23a9ed479172ed174fe4ff7b4514d4b
+```
+
+下载官方权重。LoMa-R 初始化时还会加载 DINOv2 和 DaD。已缓存的文件可以跳过，
+程序加载前会校验四个文件的 SHA256。也可用 `LOMA_R_WEIGHTS` 指定已有的 `loma_R.pth`。
+
+```bash
+hub="$(python -c 'import torch; print(torch.hub.get_dir())')/checkpoints"
+mkdir -p weights/raco_aliked_lightglue weights/loma_dedode "$hub"
+curl -fL https://github.com/cvg/RaCo/releases/download/v1.0.0/raco.pth -o weights/raco_aliked_lightglue/raco.pth
+curl -fL https://github.com/davnords/storage/releases/download/loma/loma_R.pth -o weights/loma_dedode/loma_R.pth
+curl -fL https://dl.fbaipublicfiles.com/dinov2/dinov2_vitl14/dinov2_vitl14_pretrain.pth -o "$hub/dinov2_vitl14_pretrain.pth"
+curl -fL https://github.com/Parskatt/dad/releases/download/v0.1.0/dad.pth -o "$hub/dad.pth"
+```
+
+为 RaCo + LoMa-R 指定单独的输出目录。比较前端时，可加
+`--pairs_file output/lib/sparse/0/candidate_pairs.txt` 复用默认前端生成的候选图像对。
+
+```bash
+python run_ba.py --scene input/lib --features raco-dedode-loma-r \
+  --output output/lib_loma_r
+```
+
+### 稀疏 BA 常用参数
+
 ```
 --tau_aa 1.0     AA/GG 角度过滤阈值 (°)
 --tau_ga 1.0     Air-Ground 角度过滤阈值 (°)
---topk 500       每对图像最大观测数
+--topk 500       每对图像最大观测数，设为 0 保留全部
 --max_iter 150   BA 最大迭代次数
 ```
 
-o6 图像（orientation=6）自动使用 τ=10°。
-
 ### 3. 输出
 
-稀疏模式 (`output/<scene>/sparse/0/`)，稠密模式 (`output/<scene>/dense/0/`)：
+稀疏模式 (`output/<scene>/sparse/0/`)，稠密模式 (`output/<scene>/dense/0/`)。
 
 ```
-├── cameras.bin          # 优化后相机内参 (EXIF 分组)
+├── cameras.bin          # 固定的相机内参 (EXIF 分组)
 ├── images.bin           # 优化后相机外参
 ├── points3D.bin         # 优化后 3D 点 (带颜色)
 ├── results.txt          # 定量评估结果
@@ -66,43 +119,43 @@ o6 图像（orientation=6）自动使用 τ=10°。
 └── traj_all.png         # GT vs VGGT vs BA
 ```
 
-## 管线
+## 默认稀疏管线
 
 ```
 VGGT 预测 (poses, depth, intrinsics)
     │
     ├─ EXIF 相机分组 → 每类独立内参
     ├─ SuperPoint 特征提取 (max 8192)
-    ├─ LightGlue 匹配 → 空地规则配对
+    ├─ 几何选对（每张图最多 39 对）→ LightGlue 匹配
     ├─ RANSAC 验证 (AA/GG 4px, Air-Ground 跳过)
-    ├─ 角度滤波 (o6→10°, AA/GG→1°, Air-Ground→1°)
+    ├─ 角度滤波 (AA/GG→1°, Air-Ground→1°)
     ├─ Camera-Disjoint UF → 建 track
     ├─ Top-K 滤波 (K=500/pair)
     ├─ 深度加权 3D 初始化
-    ├─ Ceres BA (Cauchy loss, 150 iter)
+    ├─ Ceres BA (Huber loss, 16px threshold, 150 iter)
     └─ 点云着色
 ```
 
 ## 关键设计
 
-- **EXIF 相机分组**: 不同相机独立内参，避免空地内参冲突导致 BA 退化
-- **Camera-Disjoint UF**: 保证同一 track 内无重复相机
-- **Air-Ground 跳过 RANSAC**: 空地视角差异大，对极几何不一致，直接使用 LG 原始匹配 + 角度滤波
-- **o6 优先**: orientation=6 的图像角度阈值自动放宽到 10°
+- 按 EXIF 相机信息分组，每组固定一套内参，避免不同相机共用标定。
+- 建轨采用 Camera-Disjoint Union-Find，保证每条轨迹中每张图最多贡献一个观测。
+- 同类图像对先做 COLMAP 几何验证，再做双向角度过滤。空地对默认直接做角度过滤。稀疏入口可用 `--ga_geometry essential` 为两种前端开启空地 E-RANSAC。
 
 ## 匹配策略
 
-`utils/pairs.py` — 自动检测空地混合场景（`Terr_` 前缀）:
+`utils/pairs.py` 的默认选对使用预测深度、外参和对应尺度的内参。每对无向边同时消耗两张图各一个名额，每张图最多 **39** 对，包括补连边。`max_pairs_per_image` 可设置为 1 到 39。与此独立，`--topk 500` 控制每对图像保留的匹配观测数。
 
-| 配对类型 | 规则 |
-|---------|------|
-| Air-Air | 15 最近邻 |
-| Ground-Ground | 20 帧滑动窗口 |
-| Air-Ground | 10 最近邻 (对称，去重) |
+1. 在每张深度图采样 16×16 个点，向其他视图做深度一致性检查。普通场景要求双向共视率均至少 10%，每个方向至少 8 个有效投影。混合空地场景按 `Terr_` 前缀分组，同类用 20% 和 8 点，跨类用 5% 和 3 点。
+2. 对通过深度检查的点，分别计算两个投影方向的三角化夹角中位数，取较小值。普通候选需要夹角 ≥ 1.5°，相机中心距离 ≥ 两帧典型场景距离均值的 2%。典型场景距离取有效采样点到相机中心的距离中位数。
+3. 按共视率、夹角和归一化基线评分，优先连接独立分量。必要时放宽几何条件补连，优先使用有共视证据的边。额外选对时优先考虑邻居少的帧，降低与已有邻居基线方向和光轴都相近的候选权重。默认候选图连通，匹配、建轨和移除低观测帧后仍可能断开。
+4. `run_ba.py` 将实际送去匹配的清单写入输出目录的 `candidate_pairs.txt`，包括没有匹配点的图像对。显式 `--pairs_file` 清单若有反向重复、自配对或任一图超过 39 对会报错。`features.json` 记录所用前端、特征分辨率和合并半径。
+
+旧的 `rules`、`distance` 和 `exhaustive` 模式只提供备选边，超过上限时也会裁减。下方历史实验数据来自旧版管线。
 
 ## 结果
 
-### test (349 帧: 146 空中 + 203 地面)
+### test（349 帧，146 空中 + 203 地面）
 
 | 指标 | VGGT | BA | 提升 |
 |------|------|-----|------|
@@ -117,7 +170,7 @@ VGGT 预测 (poses, depth, intrinsics)
 ![test: VGGT vs BA](assets/test_traj_vggt_ours.png)
 ![test: 三合一](assets/test_traj_all.png)
 
-### lib (201 帧: 123 空中 + 78 地面)
+### lib（201 帧，123 空中 + 78 地面）
 
 | 指标 | VGGT | BA | 提升 |
 |------|------|-----|------|
@@ -136,13 +189,16 @@ VGGT 预测 (poses, depth, intrinsics)
 
 | 文件 | 功能 |
 |------|------|
-| `pairs.py` | 匹配对生成 (空地规则) |
+| `pairs.py` | 基于共视、基线和三角化夹角的匹配对生成 |
 | `colmap.py` | COLMAP 二进制读写 |
 | `database.py` | COLMAP SQLite 数据库 |
 | `metrics.py` | ATE, RPE 评估指标 |
 
-## 依赖
+## 测试
 
-PyTorch, pycolmap, roma, kornia, numpy, scipy, pillow, tqdm, matplotlib
+```bash
+python -m pip install pytest
+python -m pytest -q tests
+```
 
-模型权重: `weights/sp_lg_100h.ckpt` (首次运行自动下载)
+测试无需下载额外权重。缺少 LoMa 源码时，依赖其官方匹配过滤函数的测试会跳过。

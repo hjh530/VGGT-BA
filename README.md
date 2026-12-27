@@ -2,6 +2,20 @@
 
 VGGT 预测位姿 + 深度的全局 Bundle Adjustment 优化。
 
+## 可选全局后端
+
+默认入口保留 `legacy`。用 `global_v2` 启用匹配后旋转平均、闭环拆桥、BATA 全局定位和分阶段 BA。
+
+```bash
+python run_ba.py --scene input/lib --pipeline global_v2 --output output/lib_global_v2
+python run_ba_dense.py --scene input/lib --sparse_model output/lib_global_v2 --output output/lib_dense_only
+```
+
+请为新运行选择未使用的输出目录。第二条命令读取已有模型，只写补充点云。新后端需要原图及全局预测文件，无 GT 也能运行。
+详见[输入、参数、断点和报告](docs/global_v2.md)及[固定匹配的累积对照](docs/global_comparison.md)。
+[TUM xyz 24 帧实测及复现命令](docs/global_v2_tum_xyz.md)列出了各阶段精度、资源用量和消融结果。
+下文的 1° 角滤、每对 500 个观测与历史结果属于旧流程。
+
 ## 环境配置
 
 ```bash

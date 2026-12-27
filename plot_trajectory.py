@@ -1,6 +1,6 @@
 """3D trajectory comparison: GT vs VGGT vs Ours, adapted from compare_colmap_trajectories."""
 import argparse, os, sys, numpy as np
-from utils.metrics import load_vggt
+from utils.metrics import similarity as umeyama_alignment, load_vggt
 import matplotlib; matplotlib.use('Agg')
 import matplotlib.pyplot as plt
 import utils.colmap as colmap_utils
@@ -11,22 +11,6 @@ sys.path.insert(0, os.path.dirname(__file__))
 
 def camera_center_from_w2c(R, t):
     return -(R.T @ t)
-
-
-def umeyama_alignment(src, dst):
-    if src.shape != dst.shape:
-        raise ValueError(f"Shape mismatch: {src.shape} vs {dst.shape}")
-    mu_src = src.mean(axis=0); mu_dst = dst.mean(axis=0)
-    src_centered = src - mu_src; dst_centered = dst - mu_dst
-    cov = dst_centered.T @ src_centered / src.shape[0]
-    u, singular_values, vh = np.linalg.svd(cov)
-    correction = np.eye(3)
-    if np.linalg.det(u) * np.linalg.det(vh) < 0: correction[-1, -1] = -1
-    rotation = u @ correction @ vh
-    var_src = np.mean(np.sum(src_centered ** 2, axis=1))
-    scale = np.trace(np.diag(singular_values) @ correction) / var_src
-    translation = mu_dst - scale * (rotation @ mu_src)
-    return scale, rotation, translation
 
 
 def apply_sim3(points, scale, rotation, translation):
@@ -46,7 +30,7 @@ def load_model(path):
     except Exception:
         r = pycolmap.Reconstruction(); r.read_binary(path)
         poses = {}
-        for img_id in range(1, r.num_images() + 1):
+        for img_id in r.images:
             if r.exists_image(img_id) and r.image(img_id).has_pose:
                 cfw = r.image(img_id).cam_from_world()
                 poses[r.image(img_id).name] = (cfw.rotation.matrix(), cfw.translation)
@@ -60,14 +44,14 @@ def save_plot(gt_centers, pred_centers, pred_aligned, gt_color, gt_label, pred_l
     ax1 = fig.add_subplot(121, projection='3d')
     ax1.plot(*gt_centers.T, color=gt_color, lw=2, label=gt_label)
     ax1.plot(*pred_aligned.T, color=pred_color, lw=2, label=pred_label)
-    ax1.set_title(f'3D — {pred_label} vs {gt_label} (ATE={ate_rmse:.2f}m)'); ax1.legend(fontsize=10)
+    ax1.set_title(f'3D — {pred_label} vs {gt_label} (ATE={ate_rmse:.2f})'); ax1.legend(fontsize=10)
 
     ax2 = fig.add_subplot(122)
     ax2.plot(gt_centers[:, 0], gt_centers[:, 1], color=gt_color, lw=2, label=gt_label)
     ax2.plot(pred_aligned[:, 0], pred_aligned[:, 1], color=pred_color, lw=2, label=pred_label)
     ax2.scatter(gt_centers[0, 0], gt_centers[0, 1], c='green', s=100, marker='o', label='Start', zorder=5)
     ax2.scatter(gt_centers[-1, 0], gt_centers[-1, 1], c='purple', s=100, marker='s', label='End', zorder=5)
-    ax2.set_title(f'XY — {pred_label} vs {gt_label} (ATE={ate_rmse:.2f}m)'); ax2.legend(fontsize=10); ax2.grid(alpha=0.3)
+    ax2.set_title(f'XY — {pred_label} vs {gt_label} (ATE={ate_rmse:.2f})'); ax2.legend(fontsize=10); ax2.grid(alpha=0.3)
     ax2.axis('equal')
 
     fig.tight_layout(); fig.savefig(out_path, dpi=300, bbox_inches='tight'); plt.close(fig)
@@ -88,6 +72,8 @@ def main():
 
     common = sorted(set(gt_poses) & set(vggt_poses) & set(ours_poses))
     print(f'Matched images: {len(common)}')
+    if len(common) < 3:
+        raise ValueError('Need at least three common images')
 
     def centers(poses, names):
         pts = []
@@ -143,7 +129,7 @@ def main():
 
     fig.tight_layout(); fig.savefig(f'{out}/traj_all.png', dpi=300, bbox_inches='tight'); plt.close(fig)
     print(f'Saved {out}/traj_all.png')
-    print(f'VGGT ATE={ate_v:.2f}m, Ours ATE={ate_o:.2f}m')
+    print(f'VGGT ATE={ate_v:.2f}, Ours ATE={ate_o:.2f}')
 
 
 if __name__ == '__main__':

@@ -549,6 +549,9 @@ def build_colmap_model(track_data, group_ids, group_cams, ext_all, img_names,
 # ── Evaluate ─────────────────────────────────────────────────────────────────
 
 def evaluate_ate(out_dir, ext_all, img_names, scene):
+    if not (Path(scene)/'sparse/1/images.bin').is_file():
+        print('No reference poses, skipping evaluation')
+        return
     _, gt_imgs, _ = colmap_utils.read_model(f'{scene}/sparse/1', ext='.bin')
     gt = {img.name: (colmap_utils.qvec2rotmat(img.qvec), np.asarray(img.tvec)) for img in gt_imgs.values()}
     vggt = {img_names[i]: (ext_all[i, :3, :3], ext_all[i, :3, 3]) for i in range(len(img_names))}
@@ -556,19 +559,17 @@ def evaluate_ate(out_dir, ext_all, img_names, scene):
     pred = {img.name: (colmap_utils.qvec2rotmat(img.qvec), np.asarray(img.tvec)) for img in ba_imgs.values()}
 
     def cc(R, t): return -(R.T @ t)
-    def umeyama(s, d):
-        mu_s, mu_d = s.mean(0), d.mean(0); sc, dc = s - mu_s, d - mu_d
-        cov = dc.T @ sc / len(sc); u, sv, vh = np.linalg.svd(cov); cm = np.eye(3)
-        if np.linalg.det(u) * np.linalg.det(vh) < 0: cm[-1, -1] = -1
-        R = u @ cm @ vh; sca = np.trace(np.diag(sv) @ cm) / np.mean(np.sum(sc ** 2, 1))
-        t = mu_d - sca * (R @ mu_s); return sca, R, t
+    from utils.metrics import similarity as umeyama
     common = sorted(set(gt) & set(vggt) & set(pred))
+    if len(common) < 3:
+        print("Insufficient common views for evaluation")
+        return
     cg = np.array([cc(*gt[n]) for n in common])
     cv = np.array([cc(*vggt[n]) for n in common])
     cp = np.array([cc(*pred[n]) for n in common])
     s, R, t = umeyama(cv, cg); ate_v = np.sqrt(np.mean(np.linalg.norm((s * (R @ cv.T)).T + t - cg, axis=1) ** 2))
     s, R, t = umeyama(cp, cg); ate_b = np.sqrt(np.mean(np.linalg.norm((s * (R @ cp.T)).T + t - cg, axis=1) ** 2))
-    print(f"\n=== Results ===\nVGGT ATE = {ate_v:.4f}m\nBA ATE   = {ate_b:.4f}m")
+    print(f"\n=== Results ===\nVGGT ATE = {ate_v:.4f}\nBA ATE   = {ate_b:.4f}")
     print(f"Evaluated images: {len(common)}")
     return ate_b
 
@@ -601,9 +602,24 @@ def parse_args(argv=None):
     parser.add_argument("--max_iter", type=int, default=150)
     parser.add_argument("--skip_point_coloring", action="store_true",
                         help="Skip original-image RGB sampling for faster model export")
+    parser.add_argument('--legacy_visual_ra', action='store_true',
+                        help='Use RA on the frozen raw cache before the legacy angular gate')
+    from utils.global_v2.pipeline import options
+    options(parser)
     args = parser.parse_args(argv)
-    if args.sp_res <= 0:
-        parser.error('--sp_res must be positive')
+    if args.sp_res <= 0 or args.memory_mb <= 0:
+        parser.error('Feature limit and memory budget must be positive')
+    if args.pipeline == 'global_v2':
+        if args.legacy_visual_ra:
+            parser.error('--legacy_visual_ra is only for the legacy comparison')
+        if (args.resume and args.match_cache) or (args.resume_after and not args.resume):
+            parser.error('Use --resume with --resume_after, or --match_cache independently')
+        return args
+    if (args.resume or args.report_only or args.dense or args.no_gp or args.no_completion
+            or args.no_ra or args.direct_ba or args.no_refine or args.stop_after != 'export'):
+        parser.error('Stage controls require --pipeline global_v2')
+    if args.legacy_visual_ra and not args.match_cache:
+        parser.error('--legacy_visual_ra requires --match_cache')
     if args.merge_radius is not None and args.merge_radius <= 0:
         parser.error('--merge_radius must be positive')
     if args.ga_max_error <= 0 or args.ga_min_inliers < 5:
@@ -615,6 +631,20 @@ def parse_args(argv=None):
 
 def main():
     args = parse_args()
+    if args.pipeline == "global_v2":
+        from utils.global_v2.pipeline import run
+        return run(args)
+    from utils.global_v2.pipeline import publish
+    from utils.global_v2.model import read_checked
+    dest = Path(args.output or f'output/{Path(args.scene).name}/sparse/0')
+    with publish(dest) as tmp_out:
+        args.output = str(tmp_out)
+        legacy(args)
+        read_checked(tmp_out)
+    print("Published",dest)
+
+
+def legacy(args):
     try: sys.stdout.reconfigure(line_buffering=True)
     except: pass
     device = "cuda" if torch.cuda.is_available() else "cpu"
@@ -648,19 +678,35 @@ def main():
     require_simple_preprocessing(sizes)
     K_all = group_intrinsics_at_resolution(group_ids, group_cams, sizes, Wd, Hd)
 
-    out_dir = args.output or f'output/{Path(scene).name}/sparse/0'
-    os.makedirs(out_dir, exist_ok=True)
+    out_dir = args.output
 
     # 2. Image loading ───────────────────────────────────────────────────────────────
     image_paths = [str(img_dir / name) for name in img_names]
-    imgs_tensor = load_feature_images(image_paths, args.sp_res)
-    _, _, Hsp, Wsp = imgs_tensor.shape
-    print(f"Feature grid: {Wsp}x{Hsp}, long-edge cap {args.sp_res}")
     use_loma = args.features == 'raco-dedode-loma-r'
-    imgs_sp = [imgs_tensor[i].float() if use_loma
-               else imgs_tensor[i].mean(dim=0, keepdim=True).unsqueeze(0).float()
-               for i in range(N)]
-    del imgs_tensor
+    if args.match_cache:
+        from utils.global_v2 import matching, rotation
+        from utils.global_v2.scene import Scene, transform
+        cached = Scene(args)
+        if cached.rig or np.any(cached.radial) or not np.allclose(cached.Kd, K_all):
+            raise ValueError("Legacy comparison requires the same PINHOLE intrinsics")
+        sources = matching.proposals(cached,args)
+        frozen,_ = matching.raw_cache(cached,args,sources,Path(out_dir))
+        Wsp,Hsp = map(int,cached.features[0])
+        sp_kp = [transform(A,p) for A,p in zip(cached.Af,cached.kp)]
+        if args.legacy_visual_ra:
+            _,measurements,_ = rotation.verify(cached,cached.R,cached.C,frozen)
+            R,C,stats = rotation.average(cached,cached.R,cached.C,measurements)
+            ext_all = np.concatenate([R,-R@C[...,None]],axis=2)
+            from utils.global_v2.report import dump
+            dump(Path(out_dir)/'legacy_visual_ra.json',stats)
+    else:
+        imgs_tensor = load_feature_images(image_paths, args.sp_res)
+        _, _, Hsp, Wsp = imgs_tensor.shape
+        print(f"Feature grid: {Wsp}x{Hsp}, long-edge cap {args.sp_res}")
+        imgs_sp = [imgs_tensor[i].float() if use_loma
+                   else imgs_tensor[i].mean(dim=0, keepdim=True).unsqueeze(0).float()
+                   for i in range(N)]
+        del imgs_tensor
 
     depth_t = torch.tensor(depth_all[:, None, :, :], dtype=torch.float32)
     depth_sp = F.interpolate(depth_t, size=(Hsp, Wsp), mode='bilinear', align_corners=False).squeeze(1).numpy()
@@ -669,45 +715,46 @@ def main():
     del depth_t, conf_t
     K_sp = group_intrinsics_at_resolution(group_ids, group_cams, sizes, Wsp, Hsp)
 
-    # 3. Feature extraction ────────────────────────────────────────────────────────
-    if use_loma:
-        sp, descriptor, lg, loma_filter = load_raco_dedode_loma_frontend(device)
-    else:
-        from lightglue.superpoint import SuperPoint as HLOC_SP
-        from lightglue.models.matchers.lightglue import LightGlue as HLOC_LG
-        ckpt = Path(__file__).resolve().parent / 'weights/sp_lg_100h.ckpt'
-        sp = HLOC_SP({'max_num_keypoints': 8192, 'force_num_keypoints': False,
-                      'detection_threshold': 0.005, 'nms_radius': 3, 'trainable': False}).eval().to(device)
-        sd = torch.load(ckpt, map_location='cpu', weights_only=False)
-        if 'state_dict' in sd: sd = sd['state_dict']
-        for k in list(sd.keys()):
-            if k.startswith('model.'): del sd[k]
-            elif k.startswith('superpoint.'): sd[k.replace('superpoint.', '', 1)] = sd.pop(k)
-        sp.load_state_dict(sd, strict=False)
-        lg = HLOC_LG({'filter_threshold': 0.1, 'flash': True, 'checkpointed': True}).eval().to(device)
-        sd = torch.load(ckpt, map_location='cpu', weights_only=False)
-        if 'state_dict' in sd: sd = sd['state_dict']
-        for k in list(sd.keys()):
-            if k.startswith('superpoint.'): del sd[k]
-            elif k.startswith('model.'): sd[k.replace('model.', '', 1)] = sd.pop(k)
-        lg.load_state_dict(sd, strict=False)
+    if not args.match_cache:
+        # 3. Feature extraction ────────────────────────────────────────────────────────
+        if use_loma:
+            sp, descriptor, lg, loma_filter = load_raco_dedode_loma_frontend(device)
+        else:
+            from lightglue.superpoint import SuperPoint as HLOC_SP
+            from lightglue.models.matchers.lightglue import LightGlue as HLOC_LG
+            ckpt = Path(__file__).resolve().parent / 'weights/sp_lg_100h.ckpt'
+            sp = HLOC_SP({'max_num_keypoints': 8192, 'force_num_keypoints': False,
+                          'detection_threshold': 0.005, 'nms_radius': 3, 'trainable': False}).eval().to(device)
+            sd = torch.load(ckpt, map_location='cpu', weights_only=False)
+            if 'state_dict' in sd: sd = sd['state_dict']
+            for k in list(sd.keys()):
+                if k.startswith('model.'): del sd[k]
+                elif k.startswith('superpoint.'): sd[k.replace('superpoint.', '', 1)] = sd.pop(k)
+            sp.load_state_dict(sd, strict=False)
+            lg = HLOC_LG({'filter_threshold': 0.1, 'flash': True, 'checkpointed': True}).eval().to(device)
+            sd = torch.load(ckpt, map_location='cpu', weights_only=False)
+            if 'state_dict' in sd: sd = sd['state_dict']
+            for k in list(sd.keys()):
+                if k.startswith('superpoint.'): del sd[k]
+                elif k.startswith('model.'): sd[k.replace('model.', '', 1)] = sd.pop(k)
+            lg.load_state_dict(sd, strict=False)
 
-    sp_kp = [None] * N; sp_desc = [None] * N
-    for i in tqdm(range(N), desc=args.features):
-        with torch.no_grad():
-            image = imgs_sp[i].to(device)
-            if use_loma:
-                raw = raco_features(sp, descriptor, image)
-            else:
-                raw = sp({"image": image})
-        kp = raw['keypoints'][0].cpu().numpy(); valid = kp[:, 0] >= 0
-        sp_kp[i] = kp[valid]
-        desc = raw['descriptors'][0].cpu().numpy()
-        sp_desc[i] = desc[valid] if use_loma else (
-            desc[:, valid] if desc.shape[0] != len(valid) else desc[valid])
-    del sp
-    if use_loma:
-        del descriptor
+        sp_kp = [None] * N; sp_desc = [None] * N
+        for i in tqdm(range(N), desc=args.features):
+            with torch.no_grad():
+                image = imgs_sp[i].to(device)
+                if use_loma:
+                    raw = raco_features(sp, descriptor, image)
+                else:
+                    raw = sp({"image": image})
+            kp = raw['keypoints'][0].cpu().numpy(); valid = kp[:, 0] >= 0
+            sp_kp[i] = kp[valid]
+            desc = raw['descriptors'][0].cpu().numpy()
+            sp_desc[i] = desc[valid] if use_loma else (
+                desc[:, valid] if desc.shape[0] != len(valid) else desc[valid])
+        del sp
+        if use_loma:
+            del descriptor
 
     # 4. Dedup ────────────────────────────────────────────────────────────────
     RADIUS = (args.merge_radius if args.merge_radius is not None else
@@ -728,35 +775,40 @@ def main():
                 cam_cell[(cam, cx, cy)] = kid; found = kid
             dedup_map[(cam, ki)] = found
 
-    # 5. Pair matching ──────────────────────────────────────────────────────────
-    pairs = (read_fixed_pairs(args.pairs_file, img_names) if args.pairs_file else
-             generate_pairs(img_names, ext_all, intrinsics=K_all,
-                            depth=depth_all, depth_conf=conf_all))
-    save_candidate_pairs(out_dir, img_names, pairs)
-    raw_match_data = {}
-    for ci, cj in tqdm(pairs, desc="Match"):
-        if not len(sp_kp[ci]) or not len(sp_kp[cj]):
-            continue
-        if use_loma:
-            pr = loma_match_indices(lg, loma_filter, sp_kp[ci], sp_kp[cj],
-                                    sp_desc[ci], sp_desc[cj], (Wsp, Hsp), (Wsp, Hsp))
-        else:
-            with torch.no_grad():
-                sz0 = torch.tensor(imgs_sp[ci].shape[-2:][::-1], device=device).unsqueeze(0)
-                sz1 = torch.tensor(imgs_sp[cj].shape[-2:][::-1], device=device).unsqueeze(0)
-                out = lg({"image0": imgs_sp[ci].to(device),
-                          "keypoints0": torch.from_numpy(sp_kp[ci]).unsqueeze(0).to(device),
-                          "descriptors0": torch.from_numpy(sp_desc[ci]).unsqueeze(0).to(device),
-                          "resize0": sz0,
-                          "image1": imgs_sp[cj].to(device),
-                          "keypoints1": torch.from_numpy(sp_kp[cj]).unsqueeze(0).to(device),
-                          "descriptors1": torch.from_numpy(sp_desc[cj]).unsqueeze(0).to(device),
-                          "resize1": sz1})
-            m = out["matches"][0].cpu().numpy()
-            if m.ndim == 2: pr = m
-            else: pr = np.array([[j, m[j]] for j in range(len(m)) if m[j] > -1])
-        if len(pr) > 0: raw_match_data[(ci, cj)] = pr
-    del lg, sp_desc, imgs_sp
+    if args.match_cache:
+        pairs = list(frozen)
+        save_candidate_pairs(out_dir, img_names, pairs)
+        raw_match_data = {p:m[:,:2].astype(np.int32) for p,m in frozen.items() if len(m)}
+    else:
+        # 5. Pair matching ──────────────────────────────────────────────────────────
+        pairs = (read_fixed_pairs(args.pairs_file, img_names) if args.pairs_file else
+                 generate_pairs(img_names, ext_all, intrinsics=K_all,
+                                depth=depth_all, depth_conf=conf_all))
+        save_candidate_pairs(out_dir, img_names, pairs)
+        raw_match_data = {}
+        for ci, cj in tqdm(pairs, desc="Match"):
+            if not len(sp_kp[ci]) or not len(sp_kp[cj]):
+                continue
+            if use_loma:
+                pr = loma_match_indices(lg, loma_filter, sp_kp[ci], sp_kp[cj],
+                                        sp_desc[ci], sp_desc[cj], (Wsp, Hsp), (Wsp, Hsp))
+            else:
+                with torch.no_grad():
+                    sz0 = torch.tensor(imgs_sp[ci].shape[-2:][::-1], device=device).unsqueeze(0)
+                    sz1 = torch.tensor(imgs_sp[cj].shape[-2:][::-1], device=device).unsqueeze(0)
+                    out = lg({"image0": imgs_sp[ci].to(device),
+                              "keypoints0": torch.from_numpy(sp_kp[ci]).unsqueeze(0).to(device),
+                              "descriptors0": torch.from_numpy(sp_desc[ci]).unsqueeze(0).to(device),
+                              "resize0": sz0,
+                              "image1": imgs_sp[cj].to(device),
+                              "keypoints1": torch.from_numpy(sp_kp[cj]).unsqueeze(0).to(device),
+                              "descriptors1": torch.from_numpy(sp_desc[cj]).unsqueeze(0).to(device),
+                              "resize1": sz1})
+                m = out["matches"][0].cpu().numpy()
+                if m.ndim == 2: pr = m
+                else: pr = np.array([[j, m[j]] for j in range(len(m)) if m[j] > -1])
+            if len(pr) > 0: raw_match_data[(ci, cj)] = pr
+        del lg, sp_desc, imgs_sp
 
     raw_aa_gg = {}; raw_ga = {}
     for (ci, cj), pr in raw_match_data.items():
@@ -824,8 +876,7 @@ def main():
     obs_pairs = angular_filter(pair_obs, kp_store, K_sp, ext_all, depth_sp, Wsp, Hsp,
                                is_ground, args.tau_aa, args.tau_ga)
     if not obs_pairs:
-        print("No matches!")
-        return
+        raise RuntimeError("No matches!")
 
     # 8. Camera-disjoint UF ───────────────────────────────────────────────────
     tracks, find_fn = camera_disjoint_uf(obs_pairs, kp_store)
@@ -842,7 +893,8 @@ def main():
 
     # 10. 3D init ─────────────────────────────────────────────────────────────
     track_data = init_3d_points(tracks, K_sp, ext_all, depth_sp, conf_sp, Wsp, Hsp)
-    if len(track_data) == 0: print("No valid tracks!"); return
+    if not track_data:
+        raise RuntimeError("No valid tracks!")
 
     # 11. BA ───────────────────────────────────────────────────────────────────
     tmp = tempfile.mkdtemp(prefix='ba_')
@@ -870,6 +922,8 @@ def main():
         print(f"Removed {len(low_obs)} frames with <50 obs "
               f"({n_before}→{recon.num_reg_images()} images)")
 
+    if recon.num_reg_images() < 2 or not recon.num_points3D():
+        raise RuntimeError('Insufficient BA support after legacy filtering')
     opts = pycolmap.BundleAdjustmentOptions()
     opts.refine_focal_length = False; opts.refine_extra_params = False
     opts.refine_principal_point = False
@@ -910,7 +964,8 @@ def main():
     print(f"Saved to {out_dir}/")
 
     # 12. Evaluate ─────────────────────────────────────────────────────────────
-    evaluate_ate(out_dir, ext_all, img_names, scene)
+    if not args.no_gt:
+        evaluate_ate(out_dir, ext_all, img_names, scene)
 
 
 if __name__ == "__main__":

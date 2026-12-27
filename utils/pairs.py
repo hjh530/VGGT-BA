@@ -187,6 +187,7 @@ def select_covisibility_pairs(
     ensure_nonisolated=True,
     min_parallax_deg=1.5,
     min_baseline_ratio=0.02,
+    radial=None,
 ):
     """Select image pairs using VGGT depth reprojection consistency.
 
@@ -287,6 +288,10 @@ def select_covisibility_pairs(
             axis=1,
         )
         X_cam = (K_inv[i] @ uv1.T).T * d[valid, None]
+        if radial is not None and radial[i]:
+            from utils.global_v2.scene import undistort
+            ray = undistort(K[i], radial[i], sample_uv[valid])
+            X_cam = ray * (d[valid, None] / ray[:, 2:])
         ranges[i] = np.median(np.linalg.norm(X_cam, axis=1))
         R = ext[i, :, :3]
         t = ext[i, :, 3]
@@ -334,6 +339,11 @@ def select_covisibility_pairs(
             where=np.isfinite(denominator[:, :, :, None]) &
                   (np.abs(denominator[:, :, :, None]) > 1e-12),
         )
+        if radial is not None and np.any(radial):
+            for j in np.flatnonzero(radial):
+                offset = uv[:, j] - K[j, :2, 2]
+                r2 = np.sum((offset / K[j, [0, 1], [0, 1]])**2, axis=-1)
+                uv[:, j] += offset * (radial[j]*r2)[..., None]
         valid &= (uv[:, :, :, 0] >= 0.0) & (uv[:, :, :, 0] <= w - 1.0)
         valid &= (uv[:, :, :, 1] >= 0.0) & (uv[:, :, :, 1] <= h - 1.0)
         valid &= target_enabled[None, :, None]

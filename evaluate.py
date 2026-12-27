@@ -1,26 +1,12 @@
 """Evaluate COLMAP model against GT: ATE, RRE, RTE, RRA, RTA, AUC.
 Uses name-matching + Umeyama Sim(3) alignment (same as compare_colmap_trajectories)."""
 import numpy as np, torch, sys, os
-from utils.metrics import compute_metrics, load_vggt
+from utils.metrics import similarity as umeyama, compute_metrics, load_vggt
 import pycolmap, utils.colmap as colmap_utils
 
 
 def camera_center(R, t):
     return -(R.T @ t)
-
-
-def umeyama(src, dst):
-    """Sim(3) alignment: find s, R, t s.t. s*R*src + t ≈ dst."""
-    mu_s = src.mean(0); mu_d = dst.mean(0)
-    sc = src - mu_s; dc = dst - mu_d
-    cov = dc.T @ sc / src.shape[0]
-    u, s_vals, vh = np.linalg.svd(cov)
-    c = np.eye(3)
-    if np.linalg.det(u) * np.linalg.det(vh) < 0: c[-1, -1] = -1
-    rot = u @ c @ vh
-    scale = np.trace(np.diag(s_vals) @ c) / np.mean(np.sum(sc**2, axis=1))
-    trans = mu_d - scale * (rot @ mu_s)
-    return scale, rot, trans
 
 
 def apply_sim3(pts, s, R, t):
@@ -59,7 +45,7 @@ def load_poses(path):
     # Try pycolmap format
     r = pycolmap.Reconstruction(); r.read_binary(path)
     poses = {}
-    for img_id in range(1, r.num_images() + 1):
+    for img_id in r.images:
         if r.exists_image(img_id) and r.image(img_id).has_pose:
             cfw = r.image(img_id).cam_from_world()
             poses[r.image(img_id).name] = (cfw.rotation.matrix(), cfw.translation)
@@ -94,14 +80,15 @@ def evaluate(pred_se3, gt_se3, label):
 
     # RRE, RTE
     rre, rte = compute_metrics(
-        torch.tensor(pred_aligned, dtype=torch.float32, device=device),
-        torch.tensor(gt_se3, dtype=torch.float32, device=device))
+        torch.tensor(pred_aligned, dtype=torch.float64, device=device),
+        torch.tensor(gt_se3, dtype=torch.float64, device=device))
     rre_np = rre.cpu().numpy() if hasattr(rre, 'cpu') else np.asarray(rre)
     rte_np = rte.cpu().numpy() if hasattr(rte, 'cpu') else np.asarray(rte)
 
     def recall(err, thresh):
         return (err < thresh).mean() * 100
     def auc(err, max_thresh):
+        if not len(err): return float("nan")
         bins = np.arange(int(max_thresh) + 1)
         hist, _ = np.histogram(err, bins=bins)
         return np.cumsum(hist / len(err)).mean()
@@ -109,7 +96,7 @@ def evaluate(pred_se3, gt_se3, label):
     print(f'\n{"="*50}')
     print(f'  {label}')
     print(f'{"="*50}')
-    print(f'  ATE:  {ate:.4f} m  (scale={s:.3f})')
+    print(f'  ATE:  {ate:.4f} reference units  (scale={s:.3f})')
     print(f'  RRE:  {rre_np.mean():.2f}° mean | {np.median(rre_np):.2f}° median')
     print(f'  RTE:  {rte_np.mean():.2f}° mean | {np.median(rte_np):.2f}° median')
     print(f'  RRA@5°/15°/30°:  {recall(rre_np,5):.1f}% / {recall(rre_np,15):.1f}% / {recall(rre_np,30):.1f}%')
@@ -151,6 +138,8 @@ def main():
     # Match by name
     common = sorted(set(gt) & set(vggt) & set(ours))
     print(f'Matched images: {len(common)}')
+    if len(common) < 3:
+        raise ValueError('Need at least three common images')
 
     gt_se3 = to_se3_array(gt, common)
     vggt_se3 = to_se3_array(vggt, common)

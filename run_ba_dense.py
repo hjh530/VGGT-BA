@@ -346,6 +346,9 @@ def dense_backproject(img_idx, depth_map, conf_map, K, R, t, stride, conf_thresh
 # ── Evaluate ─────────────────────────────────────────────────────────────────
 
 def evaluate_ate(out_dir, ext_all, img_names, scene):
+    if not (Path(scene)/'sparse/1/images.bin').is_file():
+        print('No reference poses, skipping evaluation')
+        return
     _, gt_imgs, _ = colmap_utils.read_model(f'{scene}/sparse/1', ext='.bin')
     gt = {img.name: (colmap_utils.qvec2rotmat(img.qvec), np.asarray(img.tvec)) for img in gt_imgs.values()}
     vggt = {img_names[i]: (ext_all[i, :3, :3], ext_all[i, :3, 3]) for i in range(len(img_names))}
@@ -353,19 +356,17 @@ def evaluate_ate(out_dir, ext_all, img_names, scene):
     pred = {img.name: (colmap_utils.qvec2rotmat(img.qvec), np.asarray(img.tvec)) for img in ba_imgs.values()}
 
     def cc(R, t): return -(R.T @ t)
-    def umeyama(s, d):
-        mu_s, mu_d = s.mean(0), d.mean(0); sc, dc = s - mu_s, d - mu_d
-        cov = dc.T @ sc / len(sc); u, sv, vh = np.linalg.svd(cov); cm = np.eye(3)
-        if np.linalg.det(u) * np.linalg.det(vh) < 0: cm[-1, -1] = -1
-        R = u @ cm @ vh; sca = np.trace(np.diag(sv) @ cm) / np.mean(np.sum(sc ** 2, 1))
-        t = mu_d - sca * (R @ mu_s); return sca, R, t
+    from utils.metrics import similarity as umeyama
     common = sorted(set(gt) & set(vggt) & set(pred))
+    if len(common) < 3:
+        print("Insufficient common views for evaluation")
+        return
     cg = np.array([cc(*gt[n]) for n in common])
     cv = np.array([cc(*vggt[n]) for n in common])
     cp = np.array([cc(*pred[n]) for n in common])
     s, R, t = umeyama(cv, cg); ate_v = np.sqrt(np.mean(np.linalg.norm((s * (R @ cv.T)).T + t - cg, axis=1) ** 2))
     s, R, t = umeyama(cp, cg); ate_b = np.sqrt(np.mean(np.linalg.norm((s * (R @ cp.T)).T + t - cg, axis=1) ** 2))
-    print(f"\n=== Results ===\nVGGT ATE = {ate_v:.4f}m\nBA ATE   = {ate_b:.4f}m")
+    print(f"\n=== Results ===\nVGGT ATE = {ate_v:.4f}\nBA ATE   = {ate_b:.4f}")
     print(f"Images: {len(img_names)}")
     return ate_b
 
@@ -373,6 +374,9 @@ def evaluate_ate(out_dir, ext_all, img_names, scene):
 # ── Main ─────────────────────────────────────────────────────────────────────
 
 def main():
+    if '--sparse_model' in sys.argv:
+        from utils.global_v2.dense import main as dense_only
+        return dense_only()
     parser = argparse.ArgumentParser(description="VGGT-BA Dense: BA + dense point cloud from stable poses")
     parser.add_argument("--scene", default="input/lib")
     parser.add_argument("--sp_res", type=int, default=1600, help="Feature long-edge limit, downscale only")
@@ -393,6 +397,16 @@ def main():
     parser.add_argument("--dense_ratio", type=float, default=0.1,
                         help="Fraction of most stable images for dense back-projection")
     args = parser.parse_args()
+    from utils.global_v2.pipeline import publish
+    from utils.global_v2.model import read_checked
+    dest = Path("output") / Path(args.scene).name / "dense/0"
+    with publish(dest) as tmp_out:
+        legacy_dense(args, str(tmp_out))
+        read_checked(tmp_out)
+    print("Published", dest)
+
+
+def legacy_dense(args, out_dir):
 
     try: sys.stdout.reconfigure(line_buffering=True)
     except: pass
@@ -511,7 +525,6 @@ def main():
     del lg, sp_desc
 
     # 6. RANSAC ────────────────────────────────────────────────────────────────
-    out_dir = f'output/{Path(scene).name}/dense/0'
     os.makedirs(out_dir, exist_ok=True)
     # Split pairs: AA/GG go through RANSAC, GA bypasses RANSAC
     raw_aa_gg = {}; raw_ga = {}
@@ -567,7 +580,7 @@ def main():
     for ki, kj, ci, cj in ransac_matches: pair_obs[(ci, cj)].append((ki, kj))
     obs_pairs = angular_filter(pair_obs, kp_store, K_sp, ext_all, depth_sp, Wsp, Hsp,
                                img_orient, is_ground, args.tau_aa, args.tau_ga)
-    if len(obs_pairs) == 0: print("No matches!"); return
+    if len(obs_pairs) == 0: raise RuntimeError("No matches!")
 
     # 8. Camera-disjoint UF ───────────────────────────────────────────────────
     tracks, find_fn = camera_disjoint_uf(obs_pairs, kp_store)
@@ -584,7 +597,7 @@ def main():
 
     # 10. 3D init ─────────────────────────────────────────────────────────────
     track_data = init_3d_points(tracks, K_sp, ext_all, depth_sp, conf_sp, Wsp, Hsp)
-    if len(track_data) == 0: print("No valid tracks!"); return
+    if len(track_data) == 0: raise RuntimeError("No valid tracks!")
 
     # 11. BA ───────────────────────────────────────────────────────────────────
     tmp = tempfile.mkdtemp(prefix='ba_dense_')
@@ -651,7 +664,7 @@ def main():
     print(f"BA: {len(pts_final)} points, {len(imgs_final)} images")
 
     # 11b. Select stable + spatially diverse frames ───────────────────────────
-    print(f"\n── Dense Back-Projection ──")
+    print("\n── Dense Back-Projection ──")
     deltas = compute_pose_deltas(ext_all, ba_poses_list, img_names)
     centers = np.array([-R.T @ t for R, t in ba_poses_list])
 

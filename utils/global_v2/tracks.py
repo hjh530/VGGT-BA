@@ -36,7 +36,7 @@ def _graph_budget(scene, edges):
     return estimate
 
 
-def _links(scene, edges, stats, banned=()):
+def _links(scene, edges, stats, banned=(), *, work=False):
     """Canonicalize, collapse duplicate measurements and keep the best score."""
     offsets = _offsets(scene)
     blocks = defaultdict(list)
@@ -45,16 +45,31 @@ def _links(scene, edges, stats, banned=()):
     for i, f in banned:
         if 0 <= i < len(ids) and 0 <= f < len(scene.kp[i]):
             forbidden[offsets[i] + f] = True
-    stats.update(self_or_same_view=0, duplicate_edges=0, banned_edges=0)
+    stats.update(self_or_same_view=0, duplicate_edges=0, banned_edges=0, invalid_edges=0)
     for (i, j), rows in edges.items():
         if not len(rows):
             continue
         if not (0 <= i < len(ids) and 0 <= j < len(ids)):
+            if work:
+                stats["invalid_edges"] += len(rows)
+                continue
             raise ValueError("Matching graph refers to unknown view")
         if i == j:
             stats["self_or_same_view"] += len(rows)
             continue
         rows = np.asarray(rows)
+        if work and rows.ndim == 2 and rows.shape[1] == 3:
+            keys = rows[:, :2]
+            usable = (
+                np.isfinite(rows).all(1)
+                & (keys >= 0).all(1)
+                & (keys < [len(scene.kp[i]), len(scene.kp[j])]).all(1)
+                & (keys == np.floor(keys)).all(1)
+            )
+            stats["invalid_edges"] += int((~usable).sum())
+            rows = rows[usable]
+            if not len(rows):
+                continue
         if rows.ndim != 2 or rows.shape[1] != 3 or not np.isfinite(rows).all():
             raise ValueError("Expected finite (feature_i, feature_j, score) rows")
         if ids[i] > ids[j]:
@@ -512,16 +527,18 @@ def _bucket_mask(sigma, ranges, lengths, metric):
     keep = np.zeros(len(lengths), bool)
     for count in range(2, 11):
         bucket = valid & (np.minimum(lengths, 10) == count)
-        if not bucket.any():
-            continue
         sample = sigma[bucket & (sigma <= 10.0 * unit)]
-        threshold = float(np.percentile(sample, 98)) if len(sample) else None
+        # Nearest order statistic. Interpolation used to discard even the
+        # largest member of a three-point bucket.
+        k = int(np.floor(0.98 * (len(sample) - 1) + 0.5)) if len(sample) else None
+        threshold = float(np.partition(sample, k)[k]) if k is not None else None
         if threshold is not None:
             keep |= bucket & (sigma <= threshold)
         stats["buckets"][str(count) if count < 10 else "10+"] = dict(
             n=int(bucket.sum()),
             samples=len(sample),
             p98_native=threshold,
+            order_index=k,
             removed=int((bucket & ~keep).sum()),
         )
     return keep, stats
@@ -642,7 +659,7 @@ def _owners(scene, tracks, offsets):
 
 
 def _work_graph(scene, edges, banned, stats):
-    blocks = list(_links(scene, edges, stats, banned))
+    blocks = list(_links(scene, edges, stats, banned, work=True))
     return np.concatenate(blocks) if blocks else np.empty((0, 2), np.int64)
 
 
@@ -664,7 +681,7 @@ def complete_merge(scene, R, C, X, tracks, edges, banned):
     # must match an assigned feature of this exact point, even after growth.
     graph = _adjacency(offsets[-1], links)
     frontier = np.flatnonzero((owner >= 0) & (np.diff(graph.indptr) > 0))
-    added = 0
+    added = rejected_pixels = 0
     while len(frontier):
         new_nodes = []
         for batch in range(0, len(frontier), _BATCH):
@@ -686,6 +703,7 @@ def complete_merge(scene, R, C, X, tracks, edges, banned):
                 pred, cam = _project(scene, Rc, Cc, ii, X[pp])
                 error = np.sum((pred - uv[nodes]) ** 2, axis=1)
                 valid = (cam[:, 2] > 0) & (error <= pixel_limit(scene, ii, 6) ** 2)
+                rejected_pixels += int((~valid).sum())
                 for k in np.flatnonzero(valid):
                     p, node, i = int(pp[k]), int(nodes[k]), int(ii[k])
                     if owner[node] >= 0 or i in views[p]:
@@ -705,6 +723,7 @@ def complete_merge(scene, R, C, X, tracks, edges, banned):
     pairs = np.sort(owner[candidates], axis=1)
     _, witness = np.unique(pairs, return_index=True, axis=0)
     merged = conflicts = inconsistent = 0
+    witnesses = []
     for u, v in candidates[np.sort(witness)]:
         a, b = int(owner[u]), int(owner[v])
         if a == b:
@@ -720,6 +739,11 @@ def complete_merge(scene, R, C, X, tracks, edges, banned):
         if not ((camera[:, 2] > 0) & (e2 <= 4.0**2)).all():
             inconsistent += 1
             continue
+        witness_keys = []
+        for node in (u, v):
+            view = int(np.searchsorted(offsets, node, side="right") - 1)
+            witness_keys.append((view, int(node - offsets[view])))
+        witnesses.append(dict(edge=witness_keys, right=tracks[b][0]))
         owner[offsets[ii[n:]] + ff[n:]] = a
         tracks[a].extend(tracks[b])
         tracks[b].clear()
@@ -729,6 +753,11 @@ def complete_merge(scene, R, C, X, tracks, edges, banned):
         merged += 1
     remaining = [i for i, t in enumerate(tracks) if t]
     stats.update(
+        growth_pixel_rejected_edges=rejected_pixels,
+        provisional=True,
+        proposed=added,
+        merge_witnesses=witnesses,
+        merge_attempts=merged + inconsistent + conflicts,
         added=added,
         merged=merged,
         merge_view_conflicts=conflicts,
@@ -740,7 +769,7 @@ def complete_merge(scene, R, C, X, tracks, edges, banned):
     return X[remaining], [tracks[i] for i in remaining], stats
 
 
-def close_new(scene, X, tracks, edges, banned, core):
+def _legacy_close(scene, X, tracks, edges, banned, core):
     """Keep new observations incident to non-bridges in their own point graph."""
     stats = dict(estimated_peak_bytes=_graph_budget(scene, edges))
     offsets = _offsets(scene)
@@ -773,9 +802,445 @@ def close_new(scene, X, tracks, edges, banned, core):
     return X, result, stats
 
 
-def complete(scene, R, C, X, tracks, edges, banned):
-    core = {obs for track in tracks for obs in track}
-    X, tracks, stats = complete_merge(scene, R, C, X, tracks, edges, banned)
-    X, tracks, closure = close_new(scene, X, tracks, edges, banned, core)
-    stats.update(closure=closure, observations=closure["observations"])
+class _AssociationCheck:
+    """Read-only induced graph and joint ray checks at the current BA poses."""
+
+    def __init__(self, scene, R, C, edges, banned, stats):
+        self.s = scene
+        self.rc, self.cc = scene.camera_poses(R, C)
+        self.offsets = _offsets(scene)
+        self.graph = _adjacency(self.offsets[-1], _work_graph(scene, edges, banned, stats))
+        self.stats = stats
+
+    def components(self, track):
+        ii, ff = np.asarray(track, dtype=int).T
+        nodes = self.offsets[ii] + ff
+        blocks = _induced_cycles(self.graph, nodes)
+        # Isolated nodes have no label and cannot support any modification.
+        obs = dict(zip(nodes, track))
+        return [{obs[node] for node in group} for group in blocks]
+
+    def rays(self, track):
+        ii, ff = np.asarray(track, dtype=int).T
+        _, q, _, _ = _measure(self.s, ii, ff)
+        return np.einsum("ni,nij->nj", q, self.rc[ii]), self.cc[ii], self.rc[ii, 2]
+
+    def joint(self, track):
+        """The fit is a validator. Only final splitting may publish a new fit."""
+        if len(track) < 3:
+            return None
+        d, centers, forward = self.rays(track)
+        xyz = _triangulate(d[None], centers[None])
+        if np.isfinite(xyz).all() and _agreement(xyz, d, centers, forward)[0].all():
+            return xyz[0]
+        return None
+
+    def invalid(self, track, xyz, merge):
+        if not np.isfinite(xyz).all():
+            return set(track)
+        ii, ff = np.asarray(track, dtype=int).T
+        uv, camera = _project(self.s, self.rc, self.cc, ii, xyz[None])
+        squared = np.sum((uv - [self.s.kp[i][f] for i, f in track]) ** 2, axis=1)
+        limit = 4.0 if merge else pixel_limit(self.s, ii, 6)
+        bad = ~(np.isfinite(squared) & (camera[:, 2] > 0) & (squared <= limit**2))
+        return {track[k] for k in np.flatnonzero(bad)}
+
+
+def _provenance(track, origin, cores):
+    """Growth appends to each intact core. Every merge concatenates these runs."""
+    sources = {}
+    start = 0
+    while start < len(track):
+        p = origin.get(track[start])
+        if p is None or track[start : start + len(cores[p])] != cores[p]:
+            raise ValueError("Invalid candidate provenance. Recompute from first")
+        start += len(cores[p])
+        while start < len(track) and track[start] not in origin:
+            sources[track[start]] = p
+            start += 1
+    return sources
+
+
+def validate_proposal(scene, X, tracks, core_xyz, cores, edges, banned, proposal):
+    """Cross-check a restored provisional state against the frozen first pass."""
+    offsets = _offsets(scene)
+    _owners(scene, cores, offsets)
+    owner, _ = _owners(scene, tracks, offsets)
+    origin = {o: p for p, core in enumerate(cores) for o in core}
+    present = {o for t in tracks for o in t}
+    witnesses = proposal.get("merge_witnesses", [])
+    if (
+        not present.issuperset(origin)
+        or not present.isdisjoint(banned)
+        or len(cores) - len(tracks) != len(witnesses)
+        or X.shape != (len(tracks), 3)
+    ):
+        raise ValueError("Candidate coverage mismatch, recompute from first")
+    cuts = set()
+    for t, x in zip(tracks, X):
+        added = _provenance(t, origin, cores)
+        sources = [origin.get(o, added.get(o)) for o in t]
+        cuts.update(cores[p][0] for p in set(sources[1:]) if p != sources[0])
+        if not np.allclose(x, core_xyz[sources].mean(0), atol=1e-12, rtol=1e-12):
+            raise ValueError("Candidate XYZ mismatch, recompute from first")
+    if {tuple(w["right"]) for w in witnesses} != cuts:
+        raise ValueError("Candidate source mismatch, recompute from first")
+    if witnesses:
+        graph = _adjacency(offsets[-1], _work_graph(scene, edges, banned, {}))
+        for w in witnesses:
+            keys = [tuple(o) for o in (*w["edge"], w["right"])]
+            if not present.issuperset(keys):
+                raise ValueError("Unknown merge witness, recompute from first")
+            u, v, right = [offsets[i] + f for i, f in keys]
+            if (
+                owner[u] != owner[v]
+                or owner[v] != owner[right]
+                or v not in graph.indices[graph.indptr[u] : graph.indptr[u + 1]]
+            ):
+                raise ValueError("Invalid merge witness, recompute from first")
+
+
+def _accept(check, track, cores, xyz, origin, cuts):
+    """Split only the affected candidate. Each retry is a strict subset."""
+    stats = check.stats
+    source = _provenance(track, origin, cores)
+    pending = [track]
+    while pending:
+        trial = pending.pop()
+        ids = list(dict.fromkeys(origin[o] for o in trial if o in origin))
+        if len(ids) == 1 and len(trial) == len(cores[ids[0]]):
+            continue
+        blocks = check.components(trial)
+        if len(blocks) != 1 or len(blocks[0]) != len(trial):
+            stats["bridge_rejections"] += 1
+            for block in blocks:
+                intact = {p for p in ids if block.issuperset(cores[p])}
+                if not intact:
+                    if block.isdisjoint(origin):
+                        stats["orphan_cycles"] += 1
+                    continue
+                # Omit fragments of a broken original core. Recompute bridges
+                # on the smaller graph, including after any geometry removal.
+                pending.append(
+                    [o for o in trial if o in block and origin.get(o, source.get(o)) in intact]
+                )
+            continue
+        merged = len(ids) > 1
+        extras = [o for o in trial if o not in origin]
+        if merged:
+            counts = defaultdict(int)
+            for o in extras:
+                counts[source[o]] += 1
+            x = np.average(xyz[ids], axis=0, weights=[len(cores[i]) + counts[i] for i in ids])
+        else:
+            x = xyz[ids[0]]
+        bad = check.invalid(trial if merged else extras, x, merged)
+        if not bad and check.joint(trial) is not None:
+            yield ids, trial, x
+            continue
+        stats["geometry_rejections"] += 1
+        if bad and bad.isdisjoint(origin):
+            pending.append([o for o in trial if o not in bad])
+        elif merged:
+            # Undo the last affecting concatenation, preserving earlier
+            # submerges and their original per-observation weights.
+            split = max(ids[1:], key=lambda p: cuts.get(cores[p][0], -1))
+            pos = trial.index(cores[split][0])
+            pending.extend((trial[:pos], trial[pos:]))
+        elif len(extras) > 1:
+            subset = _consensus(*check.rays(trial))
+            if subset is not None:
+                smaller = [trial[k] for k in subset]
+                if set(smaller).issuperset(cores[ids[0]]):
+                    pending.append(smaller)
+
+
+def _retry_free(check, result, xyz, released, old_owner, origin):
+    """One deterministic pass over competing points, with private growth.
+
+    A failed trial never reserves features. Each point is visited at most once
+    and each of its new feature IDs is visited at most once during its BFS.
+    """
+    graph, offsets, stats = check.graph, check.offsets, check.stats
+    owner, _ = _owners(check.s, result, offsets)
+
+    def neighbors(u):
+        return graph.indices[graph.indptr[u] : graph.indptr[u + 1]]
+
+    impacted = set()
+    for i, f in released:
+        impacted.update(owner[neighbors(offsets[i] + f)].tolist())
+        impacted.add(old_owner[i, f])
+    for p in sorted(impacted - {-1}):
+        core = result[p]
+        if not core:
+            continue
+        views = {i for i, _ in core}
+        nodes = [int(offsets[i] + f) for i, f in core]
+        seen = set(nodes)
+        extra = []
+        merged = len({origin[o] for o in core if o in origin}) > 1
+        for u in nodes:
+            for v in neighbors(u):
+                if owner[v] >= 0 or v in seen:
+                    continue
+                seen.add(v)
+                i = int(np.searchsorted(offsets, v, side="right") - 1)
+                o = i, int(v - offsets[i])
+                if (
+                    i in views
+                    or old_owner.get(o) == p
+                    or check.invalid([o], xyz[p], False)
+                    or (merged and check.invalid([o], xyz[p], True))
+                ):
+                    continue
+                views.add(i)
+                extra.append(o)
+                nodes.append(v)
+        if not extra:
+            continue
+        stats["retry_proposed"] += len(extra)
+        trial = core + extra
+        for block in check.components(trial):
+            if block.issuperset(core) and len(block) > len(core):
+                supported = [o for o in extra if o in block]
+                if check.joint(core + supported) is None:
+                    stats["geometry_rejections"] += 1
+                    continue
+                for i, f in supported:
+                    owner[offsets[i] + f] = p
+                result[p] = core + supported
+                stats["retry_accepted"] += len(supported)
+                break
+
+
+def _retry_merges(check, result, xyz, proposals):
+    """Revisit pairs blocked by provisional owners that were just released."""
+    graph, offsets, stats = check.graph, check.offsets, check.stats
+    owner, views = _owners(check.s, result, offsets)
+    previous = {o: p for p, t in enumerate(proposals) for o in t}
+    pairs = set()
+    for p, t in enumerate(result):
+        if not t or t == proposals[previous[t[0]]]:
+            continue
+        for i, f in t:
+            u = offsets[i] + f
+            for v in graph.indices[graph.indptr[u] : graph.indptr[u + 1]]:
+                q = int(owner[v])
+                if q >= 0 and q != p and previous[t[0]] != previous[result[q][0]]:
+                    pairs.add((min(p, q), max(p, q)))
+    # Each pair gets one chance. Track representatives follow earlier
+    # commits, including when one of the original lists has been emptied.
+    anchors = [offsets[t[0][0]] + t[0][1] if t else -1 for t in result]
+    for left, right in sorted(pairs):
+        a, b = sorted((int(owner[anchors[left]]), int(owner[anchors[right]])))
+        if a == b or not views[a].isdisjoint(views[b]):
+            continue
+        stats["retry_merge_attempts"] += 1
+        trial = result[a] + result[b]
+        n, m = len(result[a]), len(result[b])
+        x = (n * xyz[a] + m * xyz[b]) / (n + m)
+        if check.invalid(trial, x, True):
+            stats["geometry_rejections"] += 1
+            continue
+        blocks = check.components(trial)
+        if len(blocks) != 1 or len(blocks[0]) != len(trial):
+            stats["bridge_rejections"] += 1
+            continue
+        if check.joint(trial) is None:
+            stats["geometry_rejections"] += 1
+            continue
+        for i, f in result[b]:
+            owner[offsets[i] + f] = a
+        views[a].update(views[b])
+        result[a], result[b], xyz[a] = trial, [], x
+        stats["retry_merges"] += 1
+
+
+def close_new(
+    scene, R, C, X, tracks, edges, banned, core_xyz, cores, *, proposal=None, policy="strict"
+):
+    """Commit a provisional snapshot against the immutable pre-proposal groups."""
+    if policy not in ("strict", "legacy"):
+        raise ValueError("Unknown association policy")
+    offsets = _offsets(scene)
+    _owners(scene, cores, offsets)
+    _owners(scene, tracks, offsets)
+    origin = {o: p for p, t in enumerate(cores) for o in t}
+    present = {o for t in tracks for o in t}
+    if not present.issuperset(origin) or not present.isdisjoint(banned):
+        raise ValueError("Missing core observation or banned re-entry. Recompute from first")
+    if len(core_xyz) != len(cores) or len(X) != len(tracks):
+        raise ValueError("Inconsistent core/candidate XYZ. Recompute from first")
+    # Relocation supplies its own additions and must never grow outside them.
+    growth = proposal is not None
+    proposal = proposal or {}
+    stats = dict(
+        policy=policy,
+        estimated_peak_bytes=_graph_budget(scene, edges),
+        bridge_rejections=0,
+        orphan_cycles=0,
+        retry_proposed=0,
+        retry_accepted=0,
+        retry_merges=0,
+        retry_merge_attempts=0,
+        geometry_rejections=proposal.get("merge_inconsistent", 0),
+        retry_stop="no released observations" if growth else "local proposal only",
+    )
+    check = _AssociationCheck(scene, R, C, edges, banned, stats)
+    if policy == "legacy":
+        X, result, _ = _legacy_close(scene, X, tracks, edges, banned, set(origin))
+    else:
+        cuts = {tuple(w["right"]): i for i, w in enumerate(proposal.get("merge_witnesses", []))}
+        result = list(cores)
+        X = np.array(core_xyz, dtype=float, copy=True)
+        released = {}
+        for trial in tracks:
+            p = origin.get(trial[0])
+            if p is not None and trial == cores[p]:
+                continue
+            for ids, accepted, x in _accept(check, trial, cores, core_xyz, origin, cuts):
+                p = min(ids)
+                for q in ids:
+                    result[q] = []
+                result[p], X[p] = accepted, x
+            if growth:
+                released.update(_provenance(trial, origin, cores))
+        if released:
+            for t in result:
+                for o in t:
+                    released.pop(o, None)
+            if released:
+                _retry_free(check, result, X, released.keys(), released, origin)
+                stats["retry_stop"] = "one pass over competing owners"
+        if growth and (released or sum(bool(t) for t in result) > len(tracks)):
+            _retry_merges(check, result, X, tracks)
+            stats["retry_stop"] = "one pass over affected owners and merge pairs"
+        X = X[[p for p, t in enumerate(result) if t]]
+        result = [t for t in result if t]
+    _owners(scene, result, offsets)
+    committed = {o for t in result for o in t}
+    if not committed.issuperset(origin) or not committed.isdisjoint(banned):
+        raise ValueError("Association commit violated core coverage or ban")
+    # Count unsupported associations in the legacy control using the same graph.
+    unsupported_merges = unsupported_new = orphan_reentry = 0
+    for t in result:
+        ids = {origin[o] for o in t if o in origin}
+        if len(ids) == 1 and len(t) == len(cores[next(iter(ids))]):
+            continue
+        blocks = check.components(t)
+        supported = [b for b in blocks if any(b.issuperset(cores[p]) for p in ids)]
+        orphan_reentry += sum(b.isdisjoint(origin) for b in blocks)
+        unsupported_new += len(set(t).difference(origin, *supported))
+        unsupported_merges += (
+            len(ids) - 1 - sum(sum(b.issuperset(cores[p]) for p in ids) - 1 for b in supported)
+        )
+        if policy == "strict" and (len(supported) != 1 or len(supported[0]) != len(t)):
+            raise ValueError("Unsupported association after closure")
+    accepted = len(committed) - len(origin)
+    proposed = len(present) - len(origin) + stats["retry_proposed"]
+    merged = len(cores) - len(result)
+    attempted = proposal.get("merge_attempts", len(cores) - len(tracks))
+    attempted += stats["retry_merge_attempts"]
+    stats.update(
+        proposed=proposed,
+        accepted=accepted,
+        rolled_back=proposed - accepted,
+        merge_attempts=attempted,
+        merge_accepted=merged,
+        merge_rolled_back=attempted - merged,
+        merge_undone=len(result) - len(tracks) + stats["retry_merges"],
+        unsupported_merges=unsupported_merges,
+        unsupported_new=unsupported_new,
+        orphan_reentry=orphan_reentry,
+        core=len(origin),
+        core_covered=len(committed.intersection(origin)),
+        duplicate_owners=0,
+        banned_reentry=len(committed.intersection(banned)),
+        input_observations=len(present),
+        observations=len(committed),
+        tracks=len(result),
+        new_on_cycles=accepted,
+        pruned=len(present - committed),
+        changed=bool(accepted or merged),
+        net_changed=bool(accepted or merged),
+    )
+    return X, result, stats
+
+
+def complete(scene, R, C, X, tracks, edges, banned, policy="strict"):
+    proposed, trial, stats = complete_merge(scene, R, C, X, tracks, edges, banned)
+    X, tracks, closure = close_new(
+        scene, R, C, proposed, trial, edges, banned, X, tracks, proposal=stats, policy=policy
+    )
+    stats.update(
+        closure=closure,
+        observations=closure["observations"],
+        tracks=len(tracks),
+        added=closure["accepted"],
+        merged=closure["merge_accepted"],
+        changed=closure["net_changed"],
+        net_changed=closure["net_changed"],
+        provisional=False,
+    )
     return X, tracks, stats
+
+
+def final_associations(scene, R, C, X, tracks, edges, banned, cores):
+    """Revalidate modified points after final pruning, using only survivors."""
+    X, clean, _, stats = filter_points(scene, R, C, X, tracks, "final")
+    origin = {o: p for p, t in enumerate(cores) for o in t}
+    changed = set()
+    for t in tracks:
+        p = origin.get(t[0])
+        if p is None or t != cores[p]:
+            changed.update(t)
+    audit = dict(checked=0, broken=0, refitted=0, rejected_geometry=0, no_core=0)
+    stats["association_audit"] = audit
+    if not changed:
+        return X, clean, stats
+    check = _AssociationCheck(scene, R, C, edges, banned, audit)
+    result, xyz = [], []
+    for t, x in zip(clean, X):
+        if t[0] not in changed:
+            result.append(t)
+            xyz.append(x)
+            continue
+        audit["checked"] += 1
+        blocks = check.components(t)
+        if len(blocks) == 1 and len(blocks[0]) == len(t) and not blocks[0].isdisjoint(origin):
+            result.append(t)
+            xyz.append(x)
+            continue
+        audit["broken"] += 1
+        # Refit every surviving supported part in the *final* camera frame.
+        # A failed fit is dropped, never replaced by stale first-pass XYZ.
+        pending = [t]
+        while pending:
+            part = pending.pop()
+            for block in check.components(part):
+                if block.isdisjoint(origin):
+                    audit["no_core"] += 1
+                    continue
+                group = [o for o in part if o in block]
+                fit = check.joint(group)
+                if fit is not None:
+                    _, kept, _, _ = filter_points(scene, R, C, fit[None], [group], "final")
+                    if kept:
+                        if len(kept[0]) < len(group):
+                            pending.append(kept[0])
+                        else:
+                            result.append(group)
+                            xyz.append(fit)
+                            audit["refitted"] += 1
+                        continue
+                audit["rejected_geometry"] += 1
+    _owners(scene, result, check.offsets)
+    if any(o in banned for t in result for o in t):
+        raise ValueError("Banned observation in final model")
+    total = sum(map(len, result))
+    audit["rejected_observations"] = stats["observations"] - total
+    stats.update(
+        tracks=len(result), observations=total, changed=stats["changed"] or bool(audit["broken"])
+    )
+    return np.asarray(xyz).reshape(-1, 3), result, stats

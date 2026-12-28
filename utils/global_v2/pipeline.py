@@ -20,6 +20,8 @@ from . import matching, model, rotation, solver, tracks as tr
 from .report import dump, report
 from .scene import Scene, sha
 
+ASSOCIATION_VERSION = 1
+
 STAGES = (
     "prediction",
     "pairs",
@@ -63,6 +65,12 @@ def options(parser):
     g.add_argument("--dense", action="store_true")
     g.add_argument("--no_gp", action="store_true")
     g.add_argument("--no_completion", action="store_true")
+    g.add_argument(
+        "--association_policy",
+        choices=("strict", "legacy"),
+        default="strict",
+        help="global_v2 association acceptance. legacy is for controlled comparisons",
+    )
     g.add_argument("--no_ra", action="store_true")
     g.add_argument("--no_refine", action="store_true")
     g.add_argument("--direct_ba", action="store_true", help="Ablation: skip fixed-rotation stage")
@@ -105,13 +113,23 @@ def graph_size(n, i, j):
 def refine_reasons(stages):
     reasons = []
     for row in stages:
-        if row["stage"] in ("first", "complete", "closure", "relocation") and row["stats"].get(
-            "changed"
-        ):
-            reasons.append(row["stage"])
-        if row["stage"] in ("fixed", "full") and row["stats"].get("pose_changed"):
-            reasons.append(row["stage"])
+        stage, stats = row["stage"], row["stats"]
+        if stage == "closure" and stats.get("net_changed"):
+            reasons.append(stage)
+        if stage in ("first", "relocation") and stats.get("changed"):
+            reasons.append(stage)
+        if stats.get("pose_selection_changed"):
+            reasons.append(stage + "_pose_selection")
     return reasons
+
+
+def _unpack_tracks(data):
+    ends, obs = data["ends"], data["observations"]
+    if not len(ends):
+        return []
+    if ends[-1] != len(obs) or (np.diff(np.r_[0, ends]) <= 0).any():
+        raise ValueError("Invalid observation offsets, recompute from first")
+    return [[tuple(o) for o in a.tolist()] for a in np.split(obs, ends[:-1])]
 
 
 class Reconstruction:
@@ -165,6 +183,7 @@ class Reconstruction:
                     "no_gp",
                     "no_ra",
                     "no_completion",
+                    "association_policy",
                     "direct_ba",
                     "no_refine",
                     "stop_after",
@@ -216,8 +235,23 @@ class Reconstruction:
                 f"Unobservable final model, components={self.components}, support={support}"
             )
         state = self.out / ("matches_pose.npz" if name == "matches" else name + ".npz")
+        association = {}
+        if STAGES.index(name) >= STAGES.index("first"):
+            association.update(
+                association_version=ASSOCIATION_VERSION, association_stage=name, view_ids=s.ids
+            )
+            if name != "first":
+                association.update(
+                    first_sha256=self.meta["stages"][STAGES.index("first")]["sha256"],
+                    association_policy=self.args.association_policy,
+                )
+            if name == "complete":
+                association["merge_witnesses"] = np.asarray(
+                    [list(w["edge"]) + [w["right"]] for w in stats.get("merge_witnesses", [])], np.int64
+                ).reshape(-1, 3, 2)
         np.savez(
             state,
+            **association,
             R=self.R,
             C=self.C,
             Rc=rc,
@@ -273,6 +307,50 @@ class Reconstruction:
         s.budget(self.reserve + count * 384, "verified graph and copies")
         return stats
 
+    def frozen_first(self):
+        """The checksummed first snapshot is the source of grouping, order and XYZ."""
+        first = self.meta["stages"][STAGES.index("first")]
+        file = self.out / "first.npz"
+        if not file.is_file() or sha(file) != first["sha256"]:
+            raise ValueError("Missing or corrupt first checkpoint, recompute before first")
+        with np.load(file, allow_pickle=False) as data:
+            if not {"X", "observations", "ends", "banned", "core", "R", "C"} <= set(data):
+                raise ValueError("Incomplete first checkpoint, recompute before first")
+            self.check_identity(data, "first")
+            xyz, cores = data["X"], _unpack_tracks(data)
+            if (
+                xyz.shape != (len(cores), 3)
+                or not np.isfinite(xyz).all()
+                or {o for t in cores for o in t} != self.core
+                or not self.core.isdisjoint(self.banned)
+            ):
+                raise ValueError("Invalid core grouping or XYZ, recompute before first")
+        return xyz, cores
+
+    def check_identity(self, data, name):
+        if (
+            data.get("association_version") != ASSOCIATION_VERSION
+            or data.get("association_stage") != name
+            or not np.array_equal(data.get("view_ids"), self.s.ids)
+            or not np.array_equal(data.get("core"), np.asarray(sorted(self.core)).reshape(-1, 2))
+            or not np.array_equal(data.get("banned"), np.asarray(sorted(self.banned)).reshape(-1, 2))
+        ):
+            raise ValueError(
+                "Invalid association version, mapping, core or banned IDs. Recompute from first or earlier"
+            )
+        if name != "first" and (
+            data.get("first_sha256") != self.meta["stages"][STAGES.index("first")]["sha256"]
+            or data.get("association_policy") != self.args.association_policy
+        ):
+            raise ValueError("Association provenance mismatch, recompute from first")
+        if name == "complete":
+            stats = self.meta["stages"][STAGES.index("complete")]["stats"]
+            witnesses = np.asarray(
+                [list(w["edge"]) + [w["right"]] for w in stats.get("merge_witnesses", [])]
+            ).reshape(-1, 3, 2)
+            if not np.array_equal(data.get("merge_witnesses"), witnesses):
+                raise ValueError("Missing candidate provenance, recompute from first")
+
     def restore(self, src):
         src = Path(src)
         old = json.loads((src / "run.json").read_text())
@@ -292,39 +370,54 @@ class Reconstruction:
             "camera_ids",
             "implementation",
         ):
-            if old[k] != self.meta[k]:
-                raise ValueError(f"Checkpoint mismatch in {k}")
+            if old.get(k) != self.meta[k]:
+                raise ValueError(
+                    f"Checkpoint mismatch in {k}, recompute from a compatible first or earlier"
+                )
         for switch, stage in [
             ("no_ra", "ra"),
             ("no_gp", "gp"),
             ("direct_ba", "fixed"),
             ("no_completion", "complete"),
+            ("association_policy", "complete"),
             ("no_refine", "refine"),
         ]:
-            if STAGES.index(stage) < n and self.meta["config"][switch] != old["config"][switch]:
+            if STAGES.index(stage) < n and self.meta["config"][switch] != old["config"].get(switch):
                 raise ValueError(f"Cannot change --{switch} after {stage}, resume earlier")
         for k in ("K", "A_feature", "A_depth", "radial", "ids"):
             if not np.array_equal(old[k], self.meta[k]):
                 raise ValueError(f"Checkpoint calibration mismatch in {k}")
         for stage in old["stages"][:n]:
             file = src / stage["file"]
-            if file.parent != src or sha(file) != stage["sha256"]:
-                raise ValueError("Invalid checkpoint checksum")
+            expected = "matches_pose.npz" if stage["stage"] == "matches" else stage["stage"] + ".npz"
+            if (
+                file.name != expected
+                or file.parent != src
+                or not file.is_file()
+                or sha(file) != stage["sha256"]
+            ):
+                raise ValueError(
+                    f"Invalid checkpoint checksum for {stage['stage']}, recompute from first or earlier"
+                )
             shutil.copyfile(file, self.out / file.name)
             stage["restored"] = True
             self.meta["stages"].append(stage)
         self.s.budget(self.s.base + file.stat().st_size * 24, "restore checkpoint")
         with np.load(file, allow_pickle=False) as data:
+            if not {"R", "C", "X", "observations", "ends", "core", "banned"} <= set(data):
+                raise ValueError("Incomplete checkpoint, recompute from first or earlier")
             self.R, self.C, self.X = data["R"], data["C"], data["X"]
-            self.tracks = (
-                [
-                    [tuple(o) for o in a.tolist()]
-                    for a in np.split(data["observations"], data["ends"][:-1])
-                ]
-                if len(data["ends"])
-                else []
+            self.tracks = _unpack_tracks(data)
+            self.banned, self.core = map(
+                lambda k: set(map(tuple, data[k].tolist())), ("banned", "core")
             )
-            self.banned, self.core = map(lambda k: set(map(tuple, data[k].tolist())), ("banned", "core"))
+            if n > STAGES.index("first"):
+                self.check_identity(data, end)
+                frozen_xyz, frozen_tracks = self.frozen_first()
+                if end in ("complete", "closure"):
+                    with np.load(self.out / "first.npz", allow_pickle=False) as first:
+                        if any(not np.array_equal(data[k], first[k]) for k in ("R", "C")):
+                            raise ValueError("Candidate pose mismatch, recompute from first")
         self.source, self.status, self.components = (
             stage["pose_source"],
             stage["status_by_view"],
@@ -347,6 +440,17 @@ class Reconstruction:
             self.measurements = json.loads((src / "two_view.json").read_text())
             self.edges = rotation.verified_edges(self.matches, self.measurements)
             self.save_edges()
+        if end == "complete":
+            tr.validate_proposal(
+                self.s,
+                self.X,
+                self.tracks,
+                frozen_xyz,
+                frozen_tracks,
+                self.edges,
+                self.banned,
+                stage["stats"],
+            )
         return n
 
     def save_pairs(self):
@@ -369,7 +473,7 @@ class Reconstruction:
             return dict(skip="ablation")
         reasons = refine_reasons(self.meta["stages"])
         if name == "refine" and (a.no_refine or not reasons):
-            return dict(skip="ablation" if a.no_refine else "unchanged")
+            return dict(skip="ablation" if a.no_refine else "unchanged", triggers=reasons)
         old_r, old_c = self.R, self.C
         extra = self.s.limit - self.reserve - sum(map(len, self.tracks)) * 256
         self.R, self.C, self.X, stats = solver.solve(
@@ -428,6 +532,11 @@ class Reconstruction:
             self.X, self.tracks, stats = tr.prefilter(s, self.R, self.C, self.X, self.tracks)
         elif name in ("gp", "fixed", "full", "refine"):
             return self.solve(name)
+        elif name == "final" and a.association_policy == "strict":
+            _, cores = self.frozen_first()
+            self.X, self.tracks, stats = tr.final_associations(
+                s, self.R, self.C, self.X, self.tracks, self.edges, self.banned, cores
+            )
         elif name in ("first", "post_gp", "final"):
             self.X, self.tracks, banned, stats = tr.filter_points(
                 s, self.R, self.C, self.X, self.tracks, "gp" if name == "post_gp" else name
@@ -444,22 +553,30 @@ class Reconstruction:
         elif name == "closure":
             if a.no_completion:
                 return dict(skip="ablation")
+            xyz, cores = self.frozen_first()
+            proposal = self.meta["stages"][STAGES.index("complete")]["stats"]
             self.X, self.tracks, stats = tr.close_new(
-                s, self.X, self.tracks, self.edges, self.banned, self.core
+                s,
+                self.R,
+                self.C,
+                self.X,
+                self.tracks,
+                self.edges,
+                self.banned,
+                xyz,
+                cores,
+                proposal=proposal,
+                policy=a.association_policy,
             )
         elif name == "relocation":
-            if not s.rig or not s.metric or not s.relocation:
-                return dict(
-                    skip="requires explicit asynchronous calibrated metric rig and reference stream"
-                )
             from .relocation import relocate
 
-            s.scale_observable = self.meta["stages"][STAGES.index("full")]["stats"]["gauge"][
-                "scale_observable"
-            ]
+            full = self.meta["stages"][STAGES.index("full")]["stats"]
+            s.scale_observable = full["gauge"]["scale_observable"]
             self.R, self.C, self.X, self.tracks, stats = relocate(
                 s, self.R, self.C, self.X, self.tracks, self.edges, self.banned
             )
+            stats.update(full_gauge=full["gauge"], fixed_bodies=full["fixed_bodies"])
             if stats.get("status") == "skipped":
                 stats["skip"] = stats["reason"]
             if stats.get("changed"):
@@ -488,7 +605,9 @@ def run(args):
     if not args.output:
         raise ValueError("Specify a new --output directory")
     gt = (
-        None if args.no_gt else (Path(args.gt_model) if args.gt_model else Path(args.scene) / "sparse/1")
+        None
+        if args.no_gt
+        else (Path(args.gt_model) if args.gt_model else Path(args.scene) / "sparse/1")
     )
     if gt and not args.gt_model and not (gt / "images.bin").is_file():
         gt = None
@@ -496,7 +615,7 @@ def run(args):
         if args.report_only:
             if args.resume or args.dense or args.match_cache:
                 raise ValueError("Report-only mode does not run the pipeline")
-            report(args.report_only, out, gt)
+            report(args.report_only, out, gt, memory_mb=args.memory_mb)
             return
         start = time.perf_counter()
         runner = Reconstruction(args, out)
@@ -515,7 +634,7 @@ def run(args):
         runner.meta["missing_stages"] = list(STAGES[len(runner.meta["stages"]) :])
         runner.meta["output_checksums"] = {p.name: sha(p) for p in out.glob("*.bin")}
         dump(out / "run.json", runner.meta)
-        scores = report(out, out, gt)
+        scores = report(out, out, gt, memory_mb=args.memory_mb)
         print(
             "Last stage",
             scores[-1]["stage"],

@@ -163,3 +163,74 @@ def test_weak_variables_are_frozen_by_body():
     _, _, _, stats = solve(scene, R, C, X, weak_face, "full")
     assert 3 in stats["optimized_bodies"]
     assert stats["support_by_body"][3] == len(tracks) + 1
+
+
+@pytest.mark.parametrize("last_support", [50, 2])
+def test_alternating_sensors_do_not_measure_scale(last_support):
+    scene, R, C, X, _ = _scene(True)
+    views = [0, 3, 4, 7]
+    for key in ("Rcb", "tcb", "K", "radial"):
+        setattr(scene, key, getattr(scene, key)[views])
+    scene.kp = [scene.kp[i] for i in views]
+    scene.body = np.arange(4)
+    tracks = [[(i, j) for i in range(4 if j < last_support else 3)] for j in range(50)]
+
+    # Arbitrary rescaling about the first optical center leaves all measurements
+    # identical even though the calibrated lever is different at each time.
+    _, optical = scene.camera_poses(R, C)
+    lever = optical - C
+    scaled_C = optical[0] + 2.7 * (optical - optical[0]) - lever
+    scaled_X = optical[0] + 2.7 * (X - optical[0])
+    rot, centers = scene.camera_poses(R, scaled_C)
+    for i in range(len(views)):
+        uv = scene.project(i, (scaled_X - centers[i]) @ rot[i].T)
+        np.testing.assert_allclose(uv, scene.kp[i], rtol=0, atol=1e-12)
+    _, _, _, report = solve(scene, R, C, X, tracks, "full")
+    gauge = report["gauge"]
+    assert not gauge["scale_observable"]
+    assert (3 in report["fixed_bodies"]) == (last_support == 2)
+    # Freezing the weak pose can anchor scale numerically. Avoid a second lock.
+    assert (gauge["scale_body"] is None) == (last_support == 2)
+
+
+@pytest.mark.parametrize("stereo", [False, True])
+def test_scale_requires_synchronized_baseline_on_supported_structure(stereo):
+    scene, R, C, X, _ = _scene(True)
+    # The last body has only two observations of one point, one per sensor.
+    # Remove its residuals too when checking scale on the supported cameras.
+    selected = range(6) if stereo else [0, 2, 4]
+    tracks = [[(i, j) for i in selected] for j in range(50)]
+    tracks[0].extend([(6, 0), (7, 0)])
+    _, _, _, report = solve(scene, R, C, X, tracks, "full")
+    gauge = report["gauge"]
+    assert gauge["scale_observable"] is stereo
+    assert gauge["weak_bodies"] == [3]
+    assert gauge["scale_body"] is None
+    evidence = gauge["scale_evidence"]
+    assert evidence["excluded_bodies"] == [3]
+    assert evidence["observations"] == len(selected) * 50
+    assert evidence["synchronous_bodies"] == ([0, 1, 2] if stereo else [])
+    assert evidence["reason"]
+    if stereo:
+        assert evidence["rank_test"] == "passed" and evidence["scale_direction_ratio"] > 1e-12
+
+
+def test_stereo_point_unconnected_to_other_times_cannot_set_map_scale():
+    scene, R, C, X, _ = _scene(True)
+    # A point observed only by the first stereo pair has metric depth but no
+    # link to the moving cameras. The rest is an ordinary monocular map.
+    tracks = [[(0, 0), (1, 0)]] + [[(i, j) for i in (0, 2, 4, 6)] for j in range(1, 50)]
+    _, _, _, report = solve(scene, R, C, X, tracks, "full")
+    assert not report["gauge"]["scale_observable"]
+    assert report["gauge"]["scale_body"] is not None
+
+
+def test_stereo_identical_optical_centers_and_distinct_rotations():
+    scene, R, C, X, tracks = _scene(True)
+    scene.tcb[:] = 0
+    rotations, centers = scene.camera_poses(R, C)
+    scene.kp = [scene.project(i, (X - c) @ r.T) for i, (r, c) in enumerate(zip(rotations, centers))]
+    _, _, _, report = solve(scene, R, C, X, tracks, "full")
+    assert not report["gauge"]["scale_observable"]
+    assert report["gauge"]["scale_evidence"]["synchronous_bodies"] == []
+    assert report["gauge"]["scale_body"] == 1

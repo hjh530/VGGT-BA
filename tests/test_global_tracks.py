@@ -137,7 +137,10 @@ def test_p98_in_separate_buckets_and_metric_cap():
     ranges = np.ones_like(sigma) * 10
     lengths = np.array([2, 2, 2, 4, 4, 4, 4, 20])
     metric, stats = _bucket_mask(sigma, ranges, lengths, True)
-    assert metric.tolist() == [True, True, False, True, False, True, False, True]
+    assert metric.tolist() == [True, True, True, True, True, True, False, True]
+    assert stats["buckets"]["2"]["p98_native"] == 0.12
+    assert stats["buckets"]["3"]["p98_native"] is None
+    assert stats["buckets"]["10+"]["samples"] == 1
     assert stats["buckets"]["4"]["samples"] == 3
     model, _ = _bucket_mask(sigma, ranges, lengths, False)
     assert model[4]
@@ -156,7 +159,9 @@ def test_gp_retains_two_views_and_projection_jacobian_matches_difference():
     for j in range(3):
         delta = np.eye(3)[j] * 1e-6
         for i in range(3):
-            f = lambda x: scene.project(i, R[i] @ (x - C[i]))
+            def f(x):
+                return scene.project(i, R[i] @ (x - C[i]))
+
             expected = (f(X[0] + delta) - f(X[0] - delta)) / (2e-6)
             np.testing.assert_allclose(actual[i, :, j], expected, atol=1e-7)
 
@@ -172,7 +177,7 @@ def test_first_rejection_never_returns_and_only_new_cycles_survive():
         v.flags.writeable = False
     xyz, grown, stats = complete_merge(scene, R, C, clean, core, graph, banned)
     assert len(grown[0]) == 6 and stats["added"] == 3 and stats["banned_edges"] == 2
-    _, closed, stats = close_new(scene, xyz, grown, graph, banned, set(core[0]))
+    _, closed, stats = close_new(scene, R, C, xyz, grown, graph, banned, clean, core)
     assert sorted(closed[0]) == tr(0, 1, 2, 5, 6)
     assert stats["pruned"] == 1 and stats["new_on_cycles"] == 2
     assert core == [tr(0, 1, 2)] and (3, 0) not in grown[0]
@@ -187,7 +192,10 @@ def test_merge_requires_true_edge_and_unscaled_four_pixel_test():
     tracks = [tr(0, 1, 2), tr(3, 4, 5)]
     X = np.vstack((X, X + [0.01, 0.0, 0.0]))
     assert complete(scene, R, C, X, tracks, {}, set())[1] == tracks
-    graph = edges((2, 3))
+    graph = edges(*(TRIANGLE + OTHER + [(2, 3)]))
+    assert complete(scene, R, C, X, tracks, graph, set())[1] == tracks
+    assert len(complete(scene, R, C, X, tracks, graph, set(), policy="legacy")[1]) == 1
+    graph.update(edges((0, 4)))
     merged, joined, stats = complete(scene, R, C, X, tracks, graph, set())
     assert joined == [tr(0, 1, 2, 3, 4, 5)] and stats["merged"] == 1
     np.testing.assert_allclose(merged[0], X.mean(axis=0))
@@ -208,3 +216,65 @@ def test_final_uses_both_parallaxes_and_never_updates_poses():
     assert not filter_points(scene, R, C * 0.0, X, tracks, "final")[1]
     np.testing.assert_array_equal(R, initial[0])
     np.testing.assert_array_equal(C, initial[1])
+
+
+@pytest.mark.parametrize("two_cores", [False, True], ids=["complete", "merge"])
+@pytest.mark.parametrize("reverse_copy", [False, True], ids=["single", "duplicate"])
+def test_no_single_bridge_reentry(two_cores, reverse_copy):
+    s, R, C, A = make_scene(6, xyz=(0.0, 0.0, 4.0))
+    other, _, _, B = make_scene(6, xyz=(0.04, 0.0, 4.0))
+    s.kp[3:] = other.kp[3:]
+    links = TRIANGLE + OTHER + [(0, 4)]
+    if reverse_copy:
+        links.append((4, 0))
+    graph = edges(*links)
+    initial, stats = build_tracks(s, R, C, graph)
+    assert stats["bridges"] == 1 and len(initial) == 2
+    core = [tr(0, 1, 2), tr(3, 4, 5)] if two_cores else [tr(0, 1, 2)]
+    xyz = np.vstack([A, B]) if two_cores else A.copy()
+    expected = {frozenset(t): x.copy() for t, x in zip(core, xyz)}
+    out_x, out_t, _ = complete(s, R, C, xyz, core, graph, set())
+    assert len(out_x) == len(out_t) == len(expected)
+    assert {frozenset(t) for t in out_t} == set(expected)
+    for t, x in zip(out_t, out_x):
+        np.testing.assert_array_equal(x, expected[frozenset(t)])
+
+
+@pytest.mark.parametrize("two_cores", [False, True], ids=["complete", "merge"])
+def test_accept_real_cross_cycle(two_cores):
+    s, R, C, A = make_scene(6, xyz=(0.0, 0.0, 4.0))
+    graph = edges(*(TRIANGLE + OTHER + [(0, 4), (2, 5)]))
+    core = [tr(0, 1, 2), tr(3, 4, 5)] if two_cores else [tr(0, 1, 2)]
+    xyz = np.repeat(A, len(core), axis=0)
+    out_x, out_t, _ = complete(s, R, C, xyz, core, graph, set())
+    assert len(out_t) == 1 and sorted(out_t[0]) == tr(0, 1, 2, 3, 4, 5)
+    np.testing.assert_allclose(out_x, A, atol=1e-10)
+
+
+def test_bucket_strictly_above_nearest_rank_and_scale_invariance():
+    sigma = np.r_[np.linspace(0.01, 0.48, 48), 0.5, 0.5, 0.7, 100.0]
+    ranges = np.full(len(sigma), 5.0)
+    lengths = np.arange(10, 10 + len(sigma))
+    keep, stats = _bucket_mask(sigma, ranges, lengths, False)
+    assert keep[:-2].all() and not keep[-2:].any()
+    assert stats["buckets"]["10+"]["order_index"] == 49
+    assert stats["buckets"]["10+"]["p98_native"] == 0.5
+    for scale in (0.003, 2.7, 1500):
+        mask, _ = _bucket_mask(sigma * scale, ranges * scale, lengths, False)
+        np.testing.assert_array_equal(mask, keep)
+
+
+def test_refine_only_for_committed_changes():
+    from utils.global_v2.pipeline import refine_reasons
+
+    def row(stage, **stats):
+        return dict(stage=stage, stats=stats)
+
+    ordinary = [row("fixed", pose_changed=True), row("full", pose_changed=True)]
+    assert not refine_reasons(ordinary)
+    rolled_back = ordinary + [row("complete", changed=True), row("closure", net_changed=False)]
+    assert not refine_reasons(rolled_back)
+    assert refine_reasons(rolled_back + [row("first", changed=True)]) == ["first"]
+    assert refine_reasons([row("closure", net_changed=True)]) == ["closure"]
+    assert refine_reasons([row("relocation", changed=True)]) == ["relocation"]
+    assert refine_reasons([row("full", pose_selection_changed=True)]) == ["full_pose_selection"]

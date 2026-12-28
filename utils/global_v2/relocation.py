@@ -256,7 +256,7 @@ def _attempt(s, R, C, X, tracks, edges, banned, segment):
         for p, f in additions:
             if (i, f) not in core:
                 trial[p].append((i, int(f)))
-    _, trial, closure = close_new(s, X, trial, edges, banned, core)
+    _, trial, closure = close_new(s, r, c, X, trial, edges, banned, X, tracks)
     counts = defaultdict(int)
     for track in trial:
         for i, f in track:

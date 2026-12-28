@@ -99,7 +99,7 @@ def proposals(s, args):
 
 def identity(s, args, sources):
     return dict(
-        version=3,
+        version=4,
         images=[(name, sha(path)) for name, path in zip(s.names, s.paths)],
         predictions=sha(s.pred),
         manifest=sha(args.manifest) if args.manifest else None,
@@ -165,6 +165,11 @@ def _frontend(name, device):
     return sp.eval().to(device), None, lg.eval().to(device), None
 
 
+def _lightglue_resize(wh):
+    """The bundled LightGlue.forward expects HW and swaps to XY internally."""
+    return np.asarray(wh)[[1, 0]]
+
+
 @torch.inference_mode()
 def extract(s, pairs, name):
     from run_ba import raco_features, loma_match_indices
@@ -225,7 +230,7 @@ def extract(s, pairs, name):
                 for key, data in [
                     ("keypoints", xy[v]),
                     ("descriptors", desc[v]),
-                    ("resize", s.features[v]),
+                    ("resize", _lightglue_resize(s.features[v])),
                 ]:
                     batch[f"{key}{k}"] = torch.as_tensor(data[None], device=device)
             res = matcher(batch)

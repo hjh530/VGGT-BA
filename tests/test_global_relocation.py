@@ -7,7 +7,7 @@ import pytest
 from scipy.spatial.transform import Rotation
 
 from utils.global_v2.relocation import _split, relocate
-from utils.global_v2.scene import project
+from utils.global_v2.scene import project, undistort
 
 
 def _scene():
@@ -31,6 +31,7 @@ def _scene():
         ids=101 + 3 * np.arange(len(t)),
         body=np.arange(len(t)),
         sizes=np.tile([640, 512], (len(t), 1)),
+        radial=np.zeros(len(t)),
         K=np.tile([[380.0, 0.0, 320.0], [0.0, 380.0, 256.0], [0.0, 0.0, 1.0]], (len(t), 1, 1)),
         cam_ids=[1] * len(t),
         cameras={
@@ -46,6 +47,7 @@ def _scene():
     s.tcb = -np.einsum("nij,nj->ni", s.Rcb, lever)
     s.camera_poses = lambda rot, pos: (s.Rcb @ rot, pos + np.einsum("nji,nj->ni", rot, lever))
     s.project = lambda i, x: project(s.K[i], 0.0, x)
+    s.rays = lambda i, uv: undistort(s.K[i], s.radial[i], uv)
     xyz = np.random.default_rng(27).uniform([-1.0, -0.5, 3.0], [1.3, 0.6, 6.0], (50, 3))
     rc, cc = s.camera_poses(R, centers)
     s.kp = [s.project(i, (xyz - cc[i]) @ rc[i].T) for i in range(len(t))]
@@ -127,3 +129,26 @@ def test_no_single_frame_or_unbounded_segment_repair():
     _, _, _, _, stats = relocate(s, R, C, X, tracks, edges, set())
     assert stats["status"] == "evaluated"
     assert stats["streams"][0]["attempts"] == []
+
+
+def test_relocation_rolls_back_when_new_cycle_hangs_from_one_bridge():
+    s, R, C, X, tracks, graph, bad, _ = _scene()
+    # A previously filtered point has a triangle and a tail 2--3. The target
+    # frames match view 3 directly, and form a second triangle with that view.
+    # PnP has 50 valid correspondences, but no new cycle spans the whole core.
+    links = graph[0, 1]
+    for f, track in enumerate(tracks):
+        track.append((3, f))
+    graph[2, 3] = graph[tuple(bad)] = links
+    for i in bad:
+        for j in range(3):
+            del graph[j, i]
+        graph[3, i] = links
+    r, c, x, out, stats = relocate(s, R, C, X, tracks, graph, set())
+    attempt = stats["streams"][0]["attempts"][0]
+    assert "0 new cycle-supported observations" in attempt["rollback"]
+    assert not stats["changed"] and not stats["accepted_segments"]
+    assert out == tracks and all(len(t) == 4 for t in out)
+    np.testing.assert_array_equal(r, R)
+    np.testing.assert_array_equal(c, C)
+    np.testing.assert_array_equal(x, X)

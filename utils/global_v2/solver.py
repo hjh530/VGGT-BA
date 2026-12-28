@@ -6,6 +6,7 @@ normal blocks are stored as BSR, including when several sensors see one point.
 The only global factorization is of the reduced, gauge-fixed body system.
 """
 
+from copy import copy
 from dataclasses import dataclass
 from time import perf_counter
 
@@ -174,9 +175,14 @@ class _Observations:
         self.direction /= norms[:, None]
         # C_camera = C_body + offset, constant only while rotation is fixed.
         self.offset = -_mv((scene.Rcb @ R[scene.body]).transpose(0, 2, 1), scene.tcb)
+        self.check_connectivity()
+
+    def check_connectivity(self):
         # A star per point has the same components as its observation clique.
         base = self.body[self.indptr[:-1]][self.point]
-        graph = sparse.coo_matrix((np.ones(len(i), bool), (base, self.body)), shape=(self.nb, self.nb))
+        graph = sparse.coo_matrix(
+            (np.ones(len(self.body), bool), (base, self.body)), shape=(self.nb, self.nb)
+        )
         ncc, labels = sparse.csgraph.connected_components(graph, directed=False)
         if ncc != 1 or np.any(self.support == 0):
             missing = np.flatnonzero(self.support == 0).tolist()
@@ -184,6 +190,23 @@ class _Observations:
                 f"Disconnected observation graph: components={ncc}, "
                 f"body_labels={labels.tolist()}, unsupported_bodies={missing}"
             )
+
+    def subset(self, rows, bodies, counts):
+        """Reindex active observations before rebuilding all normal blocks."""
+        obs = copy(self)
+        obs.nb = len(bodies)
+        obs.direction, obs.uv, obs.view = (
+            self.direction[rows],
+            self.uv[rows],
+            self.view[rows],
+        )
+        obs.body = np.searchsorted(bodies, self.body[rows])
+        obs.support = np.bincount(obs.body, minlength=obs.nb)
+        obs.view_support = np.bincount(obs.view, minlength=len(self.view_support))
+        obs.indptr = np.r_[0, counts.cumsum()]
+        obs.point = np.repeat(np.arange(len(counts)), counts)
+        obs.check_connectivity()
+        return obs
 
     def _residual(self, sel, R, C, X, jacobian):
         b, i = self.body[sel], self.view[sel]
@@ -337,7 +360,89 @@ class _Normal:
         return dc, dp, predicted
 
 
-def _gauge(obs, C, normal):
+def _metric_scale(obs, R, C, X, normal, system):
+    """Test the undamped geometry with only a single reference pose removed."""
+    evidence = dict(synchronous_bodies=[], excluded_bodies=[], rank_test="not run")
+    if not obs.scene.metric:
+        evidence["reason"] = "model units"
+        return False, evidence
+
+    # A point seen only at one timestamp can have metric depth without
+    # constraining any inter-body motion. Remove such tracks and weak bodies
+    # together until the remaining observations support each other.
+    s = obs.scene
+    forward = (s.Rcb @ R[s.body])[:, 2]
+    rows = np.empty(len(obs.body), bool)
+    for start in range(0, len(rows), _BATCH):
+        sel = slice(start, start + _BATCH)
+        i = obs.view[sel]
+        depth = _dot(forward[i], X[obs.point[sel]] - C[obs.body[sel]]) + s.tcb[i, 2]
+        rows[sel] = depth > 0
+    starts = obs.indptr[:-1]
+    while True:
+        if obs.nb > 1:
+            lo = np.minimum.reduceat(np.where(rows, obs.body, obs.nb), starts)
+            hi = np.maximum.reduceat(np.where(rows, obs.body, -1), starts)
+            rows &= (hi > lo)[obs.point]
+        else:
+            rows &= (np.add.reduceat(rows, starts) >= 2)[obs.point]
+        support = np.bincount(obs.body[rows], minlength=obs.nb)
+        strong = support >= (3 if obs.width == 6 else 2)
+        if not np.any((support > 0) & ~strong):
+            break
+        rows &= strong[obs.body]
+    bodies = np.flatnonzero(strong)
+    counts = np.add.reduceat(rows, starts)
+    points = counts > 0
+    # Centers are compared in the body frame, only within one observed time.
+    views = np.unique(obs.view[rows])
+    centers = -_mv(s.Rcb[views].transpose(0, 2, 1), s.tcb[views])
+    low = np.full((obs.nb, 3), np.inf)
+    high = -low.copy()
+    np.minimum.at(low, s.body[views], centers)
+    np.maximum.at(high, s.body[views], centers)
+    synchronized = np.flatnonzero(np.max(high - low, axis=1) > 1e-12)
+    evidence.update(
+        observations=int(rows.sum()),
+        points=int(points.sum()),
+        excluded_bodies=np.flatnonzero(~strong).tolist(),
+        synchronous_bodies=synchronized.tolist(),
+    )
+    if not len(synchronized):
+        evidence["reason"] = "no supported synchronous optical baseline"
+        return False, evidence
+    try:
+        if not rows.all():
+            # Dropping only pose columns retains fixed residuals in the point
+            # normal blocks and can spuriously constrain the scale direction.
+            obs = obs.subset(rows, bodies, counts[points])
+            normal = obs.linearize(R[bodies], C[bodies], X[points])
+            system = normal.schur(0.0)
+        anchor = int(np.argmax(obs.support))
+        evidence["reference_body"] = int(bodies[anchor])
+        free = np.ones_like(normal.gc, dtype=bool)
+        free[anchor] = False
+        normal.solve_reduced(free, system)
+        # Explicit scale tangent about the reference optical center. The
+        # undamped Schur form lets XYZ adjust freely along this perturbation.
+        _, first = np.unique(s.body[views], return_index=True)
+        optical = C[bodies] + _mv(R[bodies].transpose(0, 2, 1), centers[first])
+        tangent = np.zeros_like(normal.gc)
+        tangent[:, :3] = optical - optical[anchor]
+        energy = float(np.sum(_diag(normal.Hcc) * tangent**2))
+        if energy > 0:
+            strength = float(tangent.ravel() @ (system[1] @ tangent.ravel())) / energy
+            if not np.isfinite(strength) or strength <= 1e-12:
+                raise ObservabilityError("Unconstrained optical scale direction")
+            evidence["scale_direction_ratio"] = strength
+    except (ValueError, np.linalg.LinAlgError) as exc:
+        evidence.update(rank_test="failed", reason=str(exc))
+        return False, evidence
+    evidence.update(rank_test="passed", reason="synchronous baseline and full undamped rank")
+    return True, evidence
+
+
+def _gauge(obs, R, C, X, normal):
     """Choose gauge on the undamped geometry, before LM may hide null modes."""
     strong = obs.support >= (3 if obs.width == 6 else 2)
     if not np.any(strong):
@@ -345,8 +450,6 @@ def _gauge(obs, C, normal):
     if obs.stage == "gp" and not np.all(strong):
         raise ObservabilityError(f"Unobservable GP bodies: {np.flatnonzero(~strong).tolist()}")
     anchor = int(np.argmax(obs.support))
-    free = np.repeat(strong[:, None], obs.width, axis=1)
-    free[anchor] = False
     gauge = dict(
         reference_body=anchor,
         reference_center=C[anchor].tolist(),
@@ -354,7 +457,8 @@ def _gauge(obs, C, normal):
         scale_body=None,
         scale_axis=None,
         baseline_component=None,
-        scale_observable=False,
+        weak_bodies=np.flatnonzero(~strong).tolist(),
+        numerical_scale_gauge="none",
     )
     measured = obs.direction
     first = obs.indptr[:-1][obs.point]
@@ -364,17 +468,18 @@ def _gauge(obs, C, normal):
     if np.max(np.ptp(camera_C, axis=0)) <= 1e-12:
         raise ObservabilityError("No baseline between observed cameras")
     system = normal.schur(0.0)
-    # A metric flag alone is insufficient. A non-central calibrated rig must
-    # actually constrain scale in *this* geometry, with the current support.
-    observed = np.flatnonzero(obs.view_support)
-    lever = -_mv(obs.scene.Rcb[observed].transpose(0, 2, 1), obs.scene.tcb[observed])
-    if obs.scene.metric and np.ptp(lever, axis=0).max() > 1e-12:
+    gauge["scale_observable"], gauge["scale_evidence"] = _metric_scale(obs, R, C, X, normal, system)
+
+    # Separately, the solver fixes under-supported poses. These constraints
+    # may already remove the numerical null mode, even in a monocular scene.
+    free = np.repeat(strong[:, None], obs.width, axis=1)
+    free[anchor] = False
+    if obs.scene.metric or not strong.all():
         try:
             normal.solve_reduced(free, system)
         except ObservabilityError:
-            pass  # A scale gauge may still be required for these observations.
+            pass
         else:
-            gauge["scale_observable"] = True
             return free, gauge
 
     # Only choose a baseline with common observed rays and true parallax.
@@ -382,18 +487,26 @@ def _gauge(obs, C, normal):
     reference = np.full(len(obs.indptr) - 1, -1, int)
     reference[obs.point[anchor_obs]] = anchor_obs
     refs = reference[obs.point]
-    valid = (refs >= 0) & (obs.body != anchor)
+    valid = (refs >= 0) & (obs.body != anchor) & strong[obs.body]
     valid &= np.linalg.norm(np.cross(measured, measured[refs]), axis=1) > 1e-8
-    candidates = np.unique(obs.body[valid])
-    if not len(candidates):
+    if not valid.any():
         raise ObservabilityError("Reference body has no observed baseline with parallax")
-    delta = C - C[anchor]
-    other = int(candidates[np.argmax(np.linalg.norm(delta[candidates], axis=1))])
-    axis = int(np.argmax(np.abs(delta[other])))
-    if abs(delta[other, axis]) <= 1e-12:
+    # Choose a component that moves under optical-center scaling even when
+    # lever arms vary between observations. The variable itself is C_body.
+    baselines = camera_C[valid] - camera_C[refs[valid]]
+    k = int(np.argmax(np.linalg.norm(baselines, axis=1)))
+    other = int(obs.body[valid][k])
+    axis = int(np.argmax(np.abs(baselines[k])))
+    if abs(baselines[k, axis]) <= 1e-12:
         raise ObservabilityError("Zero baseline for scale gauge")
     free[other, axis] = False
-    gauge.update(scale_body=other, scale_axis=axis, baseline_component=float(delta[other, axis]))
+    gauge.update(
+        scale_body=other,
+        scale_axis=axis,
+        baseline_component=float(C[other, axis] - C[anchor, axis]),
+        optical_baseline_component=float(baselines[k, axis]),
+        numerical_scale_gauge="baseline component",
+    )
     normal.solve_reduced(free, system)
     return free, gauge
 
@@ -435,7 +548,7 @@ def solve(scene, R, C, X, tracks, stage, *, max_iter=None, memory_mb=None):
     capabilities = _pycolmap_capabilities()
     obs = _Observations(scene, R, C, tracks, stage)
     normal = obs.linearize(R, C, X)
-    free, gauge = _gauge(obs, C, normal)
+    free, gauge = _gauge(obs, R, C, X, normal)
     initial = cost = normal.cost
     fixed = np.flatnonzero(~free.any(axis=1)).tolist()
     optimized = np.flatnonzero(free.any(axis=1)).tolist()
@@ -491,7 +604,11 @@ def solve(scene, R, C, X, tracks, stage, *, max_iter=None, memory_mb=None):
     if normal is None:
         normal = obs.linearize(R, C, X)
     # Reject a collapsed solution, even if regularization made the steps solvable.
-    normal.solve_reduced(free, normal.schur(0.0))
+    system = normal.schur(0.0)
+    normal.solve_reduced(free, system)
+    if stage == "full" and scene.metric and accepted:
+        # Localization relies on the support at the returned poses.
+        gauge["scale_observable"], gauge["scale_evidence"] = _metric_scale(obs, R, C, X, normal, system)
     stats = dict(
         stage=stage,
         solver="block IRLS LM / sparse Schur / SuperLU",

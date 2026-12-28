@@ -173,7 +173,7 @@ def _legacy_ba(args, meta, keypoints, masks, name, output):
     return poses, stats
 
 
-def _evaluate(meta, models, gt_path, output, provenance):
+def _evaluate(meta, models, gt_path, output, provenance, memory_mb=16384):
     gt = report.references(gt_path)
     names = meta['names']
     common = set(gt).intersection(*(set(x[0]) for x in models.values()))
@@ -186,8 +186,10 @@ def _evaluate(meta, models, gt_path, output, provenance):
         # views are not used for alignment, scoring or constructing new neighbors.
         R, C = [np.array(items) for items in zip(*(pred.get(n, (np.eye(3), np.zeros(3)))
                                                   for n in names))]
-        stats, details, temporal = report.evaluate(names, meta['views'], R, C, gt)
-        if stats['evaluation'] != 'ok':
+        stats, details, temporal = report.evaluate(
+            names, meta['views'], R, C, gt, memory_mb=memory_mb
+        )
+        if stats['evaluation'] not in ('ok', 'global rotation unobservable'):
             raise ValueError(f'Degenerate comparison for {label}')
         rows.append(dict(stage=label, input=len(names), available=len(pred),
                          coverage=len(pred)/len(names), **info, **stats))
@@ -195,9 +197,10 @@ def _evaluate(meta, models, gt_path, output, provenance):
             views.append(dict(stage=label, name=name, available=name in pred, common=name in common,
                               **details.get(i, {})))
         pairs.extend(dict(stage=label, **v) for v in temporal)
+        angles = (f"rot median {stats['rotation_median_deg']:.6g} p90 {stats['rotation_p90_deg']:.6g}"
+                  if stats['global_rotation_observable'] else stats['evaluation'])
         print(f"{label:25} {len(common):4} Sim3 ATE {stats['sim3_ate']:.7g} "
-              f"SE3 ATE {stats['se3_ate']:.7g} rot median {stats['rotation_median_deg']:.6g} "
-              f"p90 {stats['rotation_p90_deg']:.6g}")
+              f"SE3 ATE {stats['se3_ate']:.7g} {angles}")
     report.write_csv(output/'stages.csv', rows, ['stage'])
     report.write_csv(output/'views.csv', views, ['stage', 'name'])
     report.write_csv(output/'adjacent.csv', pairs,
@@ -288,7 +291,7 @@ def compare(args):
             if label in models:
                 raise ValueError('Variant label collides with a cumulative stage')
             saved(label, path, aux, 'export')
-        _evaluate(meta, models, args.gt_model or args.scene/'sparse/1', dest, provenance)
+        _evaluate(meta, models, args.gt_model or args.scene/'sparse/1', dest, provenance, args.memory_mb)
 
 
 def main():

@@ -1,7 +1,8 @@
 """Quantitative VGGT-X style AUC metrics — with proper Umeyama pre-alignment."""
 
 from pathlib import Path
-import torch, numpy as np
+import torch
+import numpy as np
 import utils.colmap as colmap_utils
 
 
@@ -34,20 +35,33 @@ def read_se3(path):
     return np.stack(se3)
 
 
-def similarity(src, dst, with_scale=True):
-    """Least-squares 3D similarity between corresponding rows."""
+def similarity(src, dst, with_scale=True, *, return_rank=False):
+    """Fit a proper 3D similarity. Rank one fixes only the line direction."""
     src, dst = (np.asarray(a, np.float64) for a in (src, dst))
-    if src.shape != dst.shape or len(src) < 2 or src.shape[1:] != (3,):
+    if src.shape != dst.shape or src.ndim != 2 or len(src) < 2 or src.shape[1:] != (3,):
         raise ValueError("Need matching Nx3 centers")
+    if not np.isfinite(src).all() or not np.isfinite(dst).all():
+        raise ValueError("Nonfinite centers")
     x, y = src - src.mean(0), dst - dst.mean(0)
-    var = np.mean(np.sum(x * x, axis=1))
-    if var <= 1e-24:
+    vx, vy = (np.mean(np.sum(a * a, axis=1)) for a in (x, y))
+    if not np.isfinite([vx, vy]).all() or min(vx, vy) <= 1e-24:
         raise ValueError("No observable baseline for alignment")
-    u, d, vt = np.linalg.svd(y.T @ x / len(x))
+    covariance = y.T @ x / len(x)
+    if not np.isfinite(covariance).all():
+        raise ValueError("Nonfinite cross covariance")
+    u, d, vt = np.linalg.svd(covariance)
+    rank = int(np.count_nonzero(d > 1e-12 * np.sqrt(vx) * np.sqrt(vy)))
+    if not rank:
+        raise ValueError("Zero cross covariance")
     sign = np.array([1.0, 1.0, np.sign(np.linalg.det(u @ vt))])
     rot = (u * sign) @ vt
-    scale = (d @ sign) / var if with_scale else 1.0
-    return scale, rot, dst.mean(0) - scale * (rot @ src.mean(0))
+    scale = (d @ sign) / vx if with_scale else 1.0
+    shift = dst.mean(0) - scale * (rot @ src.mean(0))
+    if not np.isfinite(scale) or scale <= 0 or not np.isfinite(shift).all():
+        raise ValueError("Invalid similarity transform")
+    if return_rank:
+        return scale, rot, shift, rank
+    return scale, rot, shift
 
 
 def umeyama(X, Y):
@@ -59,7 +73,9 @@ def angle_deg(rot):
     # atan2 is well conditioned at both 0 and pi.
     skew = rot - rot.swapaxes(-1, -2)
     return np.degrees(
-        np.arctan2(np.linalg.norm(skew, axis=(-2, -1)) / np.sqrt(2), rot.trace(axis1=-2, axis2=-1) - 1.0)
+        np.arctan2(
+            np.linalg.norm(skew, axis=(-2, -1)) / np.sqrt(2), rot.trace(axis1=-2, axis2=-1) - 1.0
+        )
     )
 
 
@@ -68,34 +84,51 @@ def relative(T, i, j):
     return r, T[j, :3, 3] - (r @ T[i, :3, 3, None])[..., 0]
 
 
-def compute_metrics(pred_se3, gt_se3, *, return_mask=False):
-    """Directed W2C errors. Mask indexes the rotation array, before filtering."""
+def iter_metric_blocks(pred_se3, gt_se3, *, source_block=32, target_block=512):
+    """Yield flat source-major indices, RRE, unfiltered RTE and direction mask.
+
+    Both axes are bounded. Diagonal pairs are excluded from the flat indices.
+    The caller may reduce each block immediately or scatter it into full arrays.
+    """
     p, g = [
-        np.asarray(a.detach().cpu() if torch.is_tensor(a) else a, np.float64) for a in (pred_se3, gt_se3)
+        np.asarray(a.detach().cpu() if torch.is_tensor(a) else a, np.float64)
+        for a in (pred_se3, gt_se3)
     ]
     if len(p) != len(g) or not np.isfinite(p).all() or not np.isfinite(g).all():
         raise ValueError("Invalid pose arrays")
-    re, te, masks = [], [], []
-    for start in range(0, len(p), 32):
-        i, j = np.nonzero(np.arange(start, min(start + 32, len(p)))[:, None] != np.arange(len(p)))
-        i += start
-        rp, tp = relative(p, i, j)
-        rg, tg = relative(g, i, j)
-        re.append(angle_deg(rp @ rg.transpose(0, 2, 1)))
-        valid = (np.linalg.norm(tp, axis=1) > 1e-12) & (np.linalg.norm(tg, axis=1) > 1e-12)
-        masks.append(valid)
-        te.append(
-            np.degrees(np.arctan2(np.linalg.norm(np.cross(tp, tg), axis=1), (tp * tg).sum(1)))[valid]
-        )
-    if not re:
+    n = len(p)
+    if not n:
         raise ValueError("No common poses")
-    values = np.concatenate(re), np.concatenate(te)
-    mask = np.concatenate(masks)
+    if min(source_block, target_block) < 1:
+        raise ValueError("Pose block dimensions must be positive")
+    for a in range(0, n, source_block):
+        rows = np.arange(a, min(n, a + source_block))
+        for b in range(0, n, target_block):
+            cols = np.arange(b, min(n, b + target_block))
+            i, j = np.nonzero(rows[:, None] != cols)
+            i += a
+            j += b
+            rp, tp = relative(p, i, j)
+            rg, tg = relative(g, i, j)
+            re = angle_deg(rp @ rg.transpose(0, 2, 1))
+            valid = (np.linalg.norm(tp, axis=1) > 1e-12) & (np.linalg.norm(tg, axis=1) > 1e-12)
+            te = np.degrees(np.arctan2(np.linalg.norm(np.cross(tp, tg), axis=1), (tp * tg).sum(1)))
+            yield i * (n - 1) + j - (j > i), re, te, valid
+
+
+def compute_metrics(pred_se3, gt_se3, *, return_mask=False):
+    """Directed W2C errors. Mask indexes the rotation array, before filtering."""
+    n = len(pred_se3)
+    re = np.empty(n * (n - 1))
+    te = np.empty_like(re)
+    mask = np.empty(len(re), bool)
+    for idx, r, t, valid in iter_metric_blocks(pred_se3, gt_se3):
+        re[idx], te[idx], mask[idx] = r, t, valid
     if return_mask:
-        return values[0], values[1], mask
+        return re, te[mask], mask
     if not mask.all():
         print(f"Skipped {np.count_nonzero(~mask)} zero-baseline directions")
-    return values
+    return re, te[mask]
 
 
 def evaluate_one(pred, gt, label):
@@ -148,8 +181,12 @@ def main():
     r_g, t_g = evaluate_one(ga, gt, "GA optimized (output/sparse/0)")
 
     print("\n=== Summary ===")
-    print(f"  Rot: VGGT={r_v.mean():.1f}° → GA={r_g.mean():.1f}° (Δ={r_g.mean() - r_v.mean():+.1f}°)")
-    print(f"  Trans: VGGT={t_v.mean():.1f}° → GA={t_g.mean():.1f}° (Δ={t_g.mean() - t_v.mean():+.1f}°)")
+    print(
+        f"  Rot: VGGT={r_v.mean():.1f}° → GA={r_g.mean():.1f}° (Δ={r_g.mean() - r_v.mean():+.1f}°)"
+    )
+    print(
+        f"  Trans: VGGT={t_v.mean():.1f}° → GA={t_g.mean():.1f}° (Δ={t_g.mean() - t_v.mean():+.1f}°)"
+    )
     print(
         f"  AUC rot: VGGT={np.cumsum(np.histogram(r_v, bins=np.arange(31))[0] / len(r_v)).mean():.4f} → "
         f"GA={np.cumsum(np.histogram(r_g, bins=np.arange(31))[0] / len(r_g)).mean():.4f}"

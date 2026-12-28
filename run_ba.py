@@ -567,8 +567,16 @@ def evaluate_ate(out_dir, ext_all, img_names, scene):
     cg = np.array([cc(*gt[n]) for n in common])
     cv = np.array([cc(*vggt[n]) for n in common])
     cp = np.array([cc(*pred[n]) for n in common])
-    s, R, t = umeyama(cv, cg); ate_v = np.sqrt(np.mean(np.linalg.norm((s * (R @ cv.T)).T + t - cg, axis=1) ** 2))
-    s, R, t = umeyama(cp, cg); ate_b = np.sqrt(np.mean(np.linalg.norm((s * (R @ cp.T)).T + t - cg, axis=1) ** 2))
+    def aligned_ate(centers):
+        scale, rotation, shift = umeyama(centers, cg)
+        residual = scale * centers @ rotation.T + shift - cg
+        return np.sqrt(np.mean(np.sum(residual**2, axis=1)))
+
+    try:
+        ate_v, ate_b = aligned_ate(cv), aligned_ate(cp)
+    except (ValueError, np.linalg.LinAlgError) as exc:
+        print(f"Skipping ATE evaluation because alignment failed ({exc})")
+        return
     print(f"\n=== Results ===\nVGGT ATE = {ate_v:.4f}\nBA ATE   = {ate_b:.4f}")
     print(f"Evaluated images: {len(common)}")
     return ate_b

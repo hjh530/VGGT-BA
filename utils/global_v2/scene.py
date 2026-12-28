@@ -104,10 +104,57 @@ def transform(A, uv):
     return np.asarray(uv) * A[[0, 1], [0, 1]] + A[:2, 2]
 
 
+def _mono_confidence(conf, mode, scale, source):
+    """Resolve the encoding once for the entire sequence, before sampling."""
+    if mode not in ("auto", "omega", "score", "probability", "none"):
+        raise ValueError("Unknown confidence mode. Use omega, probability, score, none or auto")
+    if conf is None and mode not in ("auto", "none"):
+        raise ValueError("Missing depth_conf")
+    if mode == "none" or conf is None:
+        return (
+            None,
+            "none",
+            dict(source="missing depth_conf" if conf is None else source, formula="p=1"),
+        )
+    # Non-finite scores must stay invalid even under reciprocal mapping.
+    for frame in conf:
+        frame[~np.isfinite(frame)] = np.nan
+    lo = np.fmin.reduce(conf, axis=None)
+    hi = np.fmax.reduce(conf, axis=None)
+    if not np.isfinite(lo):
+        raise ValueError("No finite depth_conf samples")
+    probability = 0 <= lo and hi <= 1
+    if mode == "auto":
+        mode = "probability" if probability else ("omega" if lo >= 1 else "score")
+        source = "auto range"
+    elif mode == "omega" and probability:
+        # Some Omega exporters already save probabilities. Never remap them.
+        mode = "probability"
+        source += " (already probability)"
+    if mode == "probability":
+        if not probability:
+            raise ValueError("Probability confidence must be in [0,1]")
+        formula = "p=depth_conf"
+    elif mode == "omega":
+        formula = "p=1-1/max(depth_conf,1)"
+        np.maximum(conf, 1, out=conf)
+        np.reciprocal(conf, out=conf)
+        np.subtract(1, conf, out=conf)
+    else:
+        formula = "p=max(depth_conf,0)/(max(depth_conf,0)+scale)"
+        for frame in conf:
+            np.maximum(frame, 0, out=frame)
+            frame /= frame + scale
+    return conf, mode, dict(source=source, formula=formula)
+
+
 class Scene:
     def __init__(self, args):
         root = Path(args.scene)
         self.root = root
+        self.profile = getattr(args, "profile", None)
+        mono = self.profile == "mono_raco"
+        native_raco = mono and args.features == "raco-dedode-loma-r"
         self.pred = root / "predictions.npz"
         self.limit = args.memory_mb * (1 << 20)
         with zipfile.ZipFile(self.pred) as z:
@@ -124,8 +171,17 @@ class Scene:
                 raise ValueError("depth must be 1,N,H,W,1")
             self.depth = depth[0, ..., 0].astype(np.float32, copy=False)
             self.conf = (
-                data["depth_conf"][0].astype(np.float32, copy=False) if "depth_conf" in data else None
+                data["depth_conf"][0].astype(np.float32, copy=False)
+                if "depth_conf" in data
+                else None
             )
+            encoding = "auto"
+            if mono and args.confidence == "auto" and "confidence_mode" in data:
+                encoding = data["confidence_mode"].item()
+                if isinstance(encoding, bytes):
+                    encoding = encoding.decode()
+            if mono and self.conf is not None and self.conf.shape == self.depth.shape + (1,):
+                self.conf = self.conf[..., 0]
             ext, K = data["extrinsics"][0].astype(float), data["intrinsics"][0].astype(float)
         if (
             n < 2
@@ -141,6 +197,8 @@ class Scene:
                 "Need unique names and one depth, K, pose and optional confidence per image"
             )
         meta = json.loads(Path(args.manifest).read_text()) if args.manifest else {}
+        if mono and ("rig" in meta or meta.get("relocation")):
+            raise ValueError("mono_raco requires independent frame poses without rig or relocation")
         records = meta.get("views", [{"name": name} for name in self.names])
         by_name = {r["name"]: r for r in records}
         if set(by_name) != set(self.names) or len(records) != n:
@@ -150,6 +208,7 @@ class Scene:
         if meta.get("units", "model") not in ("model", "m") or meta.get("depth_type", "z") != "z":
             raise ValueError("Expected camera-Z depth and centers in the same units")
         self.paths = []
+        self.feature_masks, self.feature_mask_sha256 = [], []
         sizes, keys = [], []
         for name, v in zip(self.names, self.views):
             if not name or Path(name).is_absolute() or ".." in Path(name).parts or "\x00" in name:
@@ -162,10 +221,30 @@ class Scene:
                 sizes.append(im.size)
                 keys.append((exif.get(271), exif.get(272), im.size))
             self.paths.append(path)
+            mask = digest = None
+            if mono and v.get("mask") is not None:
+                rel = Path(v["mask"])
+                if rel.is_absolute() or ".." in rel.parts:
+                    raise ValueError("mask must be a path relative to the scene")
+                path = root / rel
+                with Image.open(path) as image:
+                    if image.size != sizes[-1] or len(image.getbands()) != 1:
+                        raise ValueError(f"Expected native-size single-channel mask for {name}")
+                    self.budget(self.base + 8 * image.width * image.height, "feature mask")
+                    mask = np.asarray(image) > 0
+                mask.flags.writeable = False
+                self.base += mask.nbytes
+                digest = sha(path)
+            self.feature_masks.append(mask)
+            self.feature_mask_sha256.append(digest)
             if "timestamp" in v and not np.isfinite(float(v["timestamp"])):
                 raise ValueError("Invalid timestamp")
         self.sizes = np.array(sizes)
-        self.features = np.array([feature_size(s, args.sp_res) for s in sizes])
+        self.features = (
+            self.sizes.copy()
+            if native_raco
+            else np.array([feature_size(s, args.sp_res) for s in sizes])
+        )
         self.Af = np.array([np.diag([*(f / s), 1.0]) for f, s in zip(self.features, self.sizes)])
         h, w = self.depth.shape[1:]
         self.Ad = []
@@ -199,12 +278,27 @@ class Scene:
             sample = sample[np.isfinite(sample)]
             if len(sample):
                 self.conf_stats = np.percentile(sample, [0, 10, 50, 90, 100]).tolist()
-        if args.confidence == "auto":
-            self.conf_mode = "none" if self.conf is None or np.all(self.conf == 1) else "score"
-        if self.conf_mode != "none" and self.conf is None:
-            raise ValueError("Missing depth_conf")
-        if self.conf_mode == "probability" and (np.nanmin(self.conf) < 0 or np.nanmax(self.conf) > 1):
-            raise ValueError("Probability confidence must be in [0,1]")
+        self.conf_mapping = None
+        self.probability_map = mono or args.confidence == "omega"
+        if self.probability_map:
+            source = "--confidence"
+            if self.conf_mode == "auto":
+                self.conf_mode = meta.get("confidence", encoding)
+                source = (
+                    "manifest.confidence" if "confidence" in meta else "predictions.confidence_mode"
+                )
+            self.conf, self.conf_mode, self.conf_mapping = _mono_confidence(
+                self.conf, self.conf_mode, self.conf_scale, source
+            )
+        else:
+            if args.confidence == "auto":
+                self.conf_mode = "none" if self.conf is None or np.all(self.conf == 1) else "score"
+            if self.conf_mode != "none" and self.conf is None:
+                raise ValueError("Missing depth_conf")
+            if self.conf_mode == "probability" and (
+                np.nanmin(self.conf) < 0 or np.nanmax(self.conf) > 1
+            ):
+                raise ValueError("Probability confidence must be in [0,1]")
         self.calibration_stats = {}
         self.cameras = {}
         self.explicit = bool(args.intrinsics_model)
@@ -249,8 +343,13 @@ class Scene:
             c = self.cameras[g]
             if sizes[i] != (c.width, c.height) or int(self.views[i].get("camera_id", g)) != g:
                 raise ValueError("Camera ID or image size mismatch")
-        self.K, self.radial = map(np.asarray, zip(*(calibration(self.cameras[g]) for g in self.cam_ids)))
+        self.K, self.radial = map(
+            np.asarray, zip(*(calibration(self.cameras[g]) for g in self.cam_ids))
+        )
         self.Kd, self.Kf = self.Ad @ self.K, self.Af @ self.K
+        if mono:
+            for array in (self.K, self.Kd, self.Kf, self.radial):
+                array.flags.writeable = False
         self._bodies(meta, check_rotation(ext[:, :, :3]), ext[:, :, 3])
         self.kp = []
         self.budget(self.base + n * n * 160, "candidate graph")
@@ -263,7 +362,11 @@ class Scene:
         self.tcb = np.zeros((n, 3))
         self.body = np.arange(n)
         if self.rig:
-            if not self.explicit or "units" not in meta or meta["rig"].get("units") != meta.get("units"):
+            if (
+                not self.explicit
+                or "units" not in meta
+                or meta["rig"].get("units") != meta.get("units")
+            ):
                 raise ValueError("Fixed rig requires calibration and matching explicit units")
             groups, seen, times = {}, set(), {}
             for i, v in enumerate(self.views):
@@ -274,7 +377,11 @@ class Scene:
                 seen.add((key, sensor))
                 self.body[i] = groups.setdefault(key, len(groups))
                 T = np.asarray(meta["rig"]["T_CB"][sensor], float)
-                if T.shape != (4, 4) or not np.allclose(T[3], [0, 0, 0, 1]) or not np.isfinite(T).all():
+                if (
+                    T.shape != (4, 4)
+                    or not np.allclose(T[3], [0, 0, 0, 1])
+                    or not np.isfinite(T).all()
+                ):
                     raise ValueError("Invalid T_CB")
                 self.Rcb[i], self.tcb[i] = check_rotation(T[:3, :3]), T[:3, 3]
         rb = self.Rcb.transpose(0, 2, 1) @ R
@@ -314,8 +421,11 @@ class Scene:
         prob = np.ones_like(z)
         if self.conf_mode != "none":
             p = self.conf[i, y, x].astype(float)
-            if self.conf_mode == "score":
-                p = np.maximum(p, 0)
-                p = p / (p + self.conf_scale)
-            prob = np.clip(p, 0.05, 1.0)
+            if self.probability_map:
+                prob = p  # depth_weights applies the 0.05 floor only when weighting.
+            else:
+                if self.conf_mode == "score":
+                    p = np.maximum(p, 0)
+                    p = p / (p + self.conf_scale)
+                prob = np.clip(p, 0.05, 1.0)
         return np.where(good & (z > 0) & np.isfinite(z + prob), z, np.nan), prob

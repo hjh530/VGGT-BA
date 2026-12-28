@@ -47,10 +47,20 @@ STAGES = (
 
 def options(parser):
     g = parser.add_argument_group("Global reconstruction")
-    g.add_argument("--pipeline", choices=("legacy", "global_v2"), default="legacy")
+    g.add_argument(
+        "--profile", choices=("mono_raco",), help="Monocular RaCo / LoMa-R with strict global_v2 BA"
+    )
+    g.add_argument(
+        "--ba_kernels",
+        choices=("original", "cauchy1"),
+        help="Within mono_raco, compare original and 1 px Cauchy full/refine kernels",
+    )
+    g.add_argument("--pipeline", choices=("legacy", "global_v2"))
     g.add_argument("--manifest")
     g.add_argument("--memory_mb", type=int, default=16384)
-    g.add_argument("--confidence", choices=("auto", "score", "probability", "none"), default="auto")
+    g.add_argument(
+        "--confidence", choices=("auto", "score", "probability", "omega", "none"), default="auto"
+    )
     g.add_argument("--score_scale", type=float, default=1.0)
     g.add_argument("--pair_mode", choices=("geometry", "prior", "union"), default="geometry")
     g.add_argument("--prior_distance", type=float)
@@ -74,7 +84,48 @@ def options(parser):
     g.add_argument("--no_ra", action="store_true")
     g.add_argument("--no_refine", action="store_true")
     g.add_argument("--direct_ba", action="store_true", help="Ablation: skip fixed-rotation stage")
+    # Distinguish explicit legacy switches from defaults without reparsing argv.
+    parser.set_defaults(features=None, sp_res=None, max_iter=None, topk=None)
     return parser
+
+
+def resolve_profile(parser, args):
+    """Resolve once, before either legacy or global_v2 validates its own options."""
+    args.profile_overrides = {}
+    if args.profile == "mono_raco":
+        for key, expected in (
+            ("pipeline", "global_v2"),
+            ("pair_mode", "geometry"),
+            ("association_policy", "strict"),
+        ):
+            if getattr(args, key) not in (None, expected):
+                parser.error(f"--profile mono_raco requires --{key} {expected}")
+            setattr(args, key, expected)
+        for key in ("max_iter", "topk", "merge_radius", "prior_distance"):
+            if getattr(args, key) is not None:
+                parser.error(f"--{key} is incompatible with --profile mono_raco")
+        for key, default in (("features", "raco-dedode-loma-r"), ("ba_kernels", "cauchy1")):
+            value = getattr(args, key) or default
+            if value != default:
+                args.profile_overrides[key] = value
+            setattr(args, key, value)
+        if args.features != "superpoint" and args.sp_res is not None:
+            parser.error("mono_raco detects on native images, --sp_res requires --features superpoint")
+        for key in ("no_ra", "no_gp", "direct_ba", "no_completion", "no_refine"):
+            if getattr(args, key):
+                args.profile_overrides[key] = True
+    else:
+        if args.ba_kernels is not None:
+            parser.error("--ba_kernels requires --profile mono_raco")
+        args.pipeline = args.pipeline or "legacy"
+        args.features = args.features or "superpoint"
+        args.ba_kernels = "original"
+    if args.confidence == "omega" and not args.profile:
+        parser.error("--confidence omega requires --profile mono_raco")
+    for name, default in (("sp_res", 1600), ("topk", 500), ("max_iter", 150)):
+        if getattr(args, name) is None:
+            setattr(args, name, default)
+    return args
 
 
 @contextmanager
@@ -136,6 +187,7 @@ class Reconstruction:
     def __init__(self, args, out):
         self.args, self.out = args, out
         self.s = s = Scene(args)
+        self.schedule = solver.stage_config(args.ba_kernels)
         self.R, self.C = s.R.copy(), s.C.copy()
         self.X, self.tracks = np.empty((0, 3)), []
         self.core, self.banned = set(), set()
@@ -143,6 +195,7 @@ class Reconstruction:
         self.status = ["predicted"] * len(s.names)
         self.components = None
         self.meta = dict(
+            profile=args.profile,
             names=s.names,
             views=s.views,
             ids=s.ids,
@@ -162,9 +215,11 @@ class Reconstruction:
             confidence=s.conf_mode,
             score_scale=s.conf_scale,
             confidence_percentiles=s.conf_stats,
-            score_mapping="uncalibrated p=max(score,0)/(max(score,0)+scale)"
-            if s.conf_mode == "score"
-            else None,
+            score_mapping=s.conf_mapping
+            if args.profile
+            else (
+                "uncalibrated p=max(score,0)/(max(score,0)+scale)" if s.conf_mode == "score" else None
+            ),
             versions=dict(
                 scipy=scipy.__version__,
                 numpy=np.__version__,
@@ -194,6 +249,45 @@ class Reconstruction:
             predictions_sha256=sha(s.pred),
             manifest_sha256=sha(args.manifest) if args.manifest else None,
         )
+
+        self.meta["config"].update(
+            profile=args.profile,
+            pipeline=args.pipeline,
+            overrides=args.profile_overrides,
+            features=args.features,
+            frontend=matching.frontend_config(args.profile, args.features),
+            pair_mode=args.pair_mode,
+            pairing=matching.pair_config(args),
+            ba_kernels=args.ba_kernels,
+            solver={key: list(value) for key, value in self.schedule.items()},
+            confidence=s.conf_mode,
+            confidence_requested=args.confidence,
+            score_mapping=self.meta["score_mapping"],
+            calibration=self.meta["calibration"],
+            intrinsics_fixed=True,
+            prior_gate_applied=False,
+            topk=None,
+        )
+        if args.profile and args.features != "superpoint":
+            self.meta["config"]["sp_res"] = None
+
+    def stage_settings(self, name):
+        cfg = self.meta["config"]
+        settings = dict(
+            profile=self.args.profile,
+            pipeline=self.args.pipeline,
+            features=self.args.features,
+            association_policy=self.args.association_policy,
+            confidence=cfg["confidence"],
+            calibration=cfg["calibration"],
+        )
+        if name in self.schedule:
+            settings["solver"] = cfg["solver"][name]
+        if name == "pairs":
+            settings["pairing"] = cfg["pairing"]
+        if name == "matches":
+            settings["frontend"] = cfg["frontend"]
+        return settings
 
     def record(self, name, stats, start):
         s = self.s
@@ -264,6 +358,12 @@ class Reconstruction:
         )
         stage = dict(
             stage=name,
+            effective=self.stage_settings(name),
+            pose_updated=bool(
+                stats.get("pose_changed")
+                or (name == "relocation" and stats.get("changed"))
+                or (name == "ra" and np.any(np.asarray(stats.get("change_deg", [])) > 1e-9))
+            ),
             status="skipped" if "skip" in stats else "completed",
             pose_source=self.source,
             file=state.name,
@@ -361,6 +461,7 @@ class Reconstruction:
         if [a["stage"] for a in old["stages"][:n]] != list(STAGES[:n]):
             raise ValueError("Missing requested checkpoint")
         for k in (
+            "profile",
             "predictions_sha256",
             "manifest_sha256",
             "frontend",
@@ -374,6 +475,17 @@ class Reconstruction:
                 raise ValueError(
                     f"Checkpoint mismatch in {k}, recompute from a compatible first or earlier"
                 )
+        # Compare the executed prefix, never reject a fixed checkpoint solely
+        # because a future loss has changed. A full snapshot includes that loss.
+        for key, settings in self.meta["config"]["solver"].items():
+            if STAGES.index(key) >= n:
+                continue
+            old_stage = old["stages"][STAGES.index(key)]
+            if (
+                old["config"].get("solver", {}).get(key) != settings
+                or old_stage.get("effective", {}).get("solver") != settings
+            ):
+                raise ValueError(f"Solver mismatch at {key}, resume before {key}")
         for switch, stage in [
             ("no_ra", "ra"),
             ("no_gp", "gp"),
@@ -477,7 +589,14 @@ class Reconstruction:
         old_r, old_c = self.R, self.C
         extra = self.s.limit - self.reserve - sum(map(len, self.tracks)) * 256
         self.R, self.C, self.X, stats = solver.solve(
-            self.s, self.R, self.C, self.X, self.tracks, name, memory_mb=extra / 2**20
+            self.s,
+            self.R,
+            self.C,
+            self.X,
+            self.tracks,
+            name,
+            memory_mb=extra / 2**20,
+            config=self.schedule,
         )
         stats["pose_changed"] = bool(
             np.max(np.abs(self.C - old_c)) > 1e-9 or np.max(np.abs(self.R - old_r)) > 1e-9
@@ -622,15 +741,39 @@ def run(args):
         first = runner.restore(args.resume) if args.resume else 0
         for name in STAGES[first : STAGES.index(args.stop_after) + 1]:
             begin = start if name == "prediction" else time.perf_counter()
-            stats = runner.step(name)
-            runner.record(name, stats, begin)
+            try:
+                stats = runner.step(name)
+                runner.record(name, stats, begin)
+            except (ValueError, RuntimeError, FloatingPointError, np.linalg.LinAlgError) as exc:
+                if args.profile:
+                    # publish() discards incomplete models. Keep diagnostics
+                    # separately, without overwriting any earlier attempt.
+                    dest = Path(args.output)
+                    failure = dict(
+                        status="failed",
+                        stage=name,
+                        error_type=type(exc).__name__,
+                        error=str(exc),
+                        config=runner.meta["config"],
+                        effective=runner.stage_settings(name),
+                        tracks=len(runner.tracks),
+                        observations=sum(map(len, runner.tracks)),
+                        completed=[s["stage"] for s in runner.meta["stages"]],
+                        **resources(),
+                    )
+                    with tempfile.NamedTemporaryFile(
+                        dir=dest.parent, prefix=dest.name + ".failed-", suffix=".json", delete=False
+                    ) as log:
+                        dump(log.name, failure)
+                    print("Failed stage", name, "diagnostics", log.name, flush=True)
+                raise
         if args.dense:
             if args.stop_after != "export":
                 raise ValueError("Densification requires export")
             from .dense import densify
 
             runner.meta["dense"] = densify(runner.s, out, out / "dense")
-        runner.meta.update(seconds=time.perf_counter() - start, **resources())
+        runner.meta.update(status="completed", seconds=time.perf_counter() - start, **resources())
         runner.meta["missing_stages"] = list(STAGES[len(runner.meta["stages"]) :])
         runner.meta["output_checksums"] = {p.name: sha(p) for p in out.glob("*.bin")}
         dump(out / "run.json", runner.meta)

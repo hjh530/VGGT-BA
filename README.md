@@ -16,6 +16,32 @@ python run_ba_dense.py --scene input/lib --sparse_model output/lib_global_v2 --o
 [TUM xyz 24 帧实测及复现命令](docs/global_v2_tum_xyz.md)列出了各阶段精度、资源用量和消融结果。
 下文的 1° 角滤、每对 500 个观测与历史结果属于旧流程。
 
+## 单目预设 mono_raco
+
+安装下文的公开 RaCo、DeDoDe-G 和 LoMa-R 依赖及权重后，可用已有的 VGGT 或 Omega 预测运行。使用新输出目录。
+
+```bash
+python run_ba.py --scene input/SCENE --profile mono_raco --output output/SCENE_mono_raco
+```
+
+预设自动选择 `global_v2`、`geometry`、`raco-dedode-loma-r`、`strict` 和 `--ba_kernels cauchy1`。不指定预设时仍默认运行 legacy，单独指定 `--pipeline global_v2` 仍使用 SuperPoint + LightGlue 和原核组合。缺少可选模型时会报错。公开 LoMa-R 的权重和预处理与外部 RaCo4096 实验并未确认相同。
+
+- 每帧有独立位姿，拒绝 rig 和异步重定位配置。优先通过 `--intrinsics_model` 提供原图标定，否则按组取预测内参中位数，固定到导出。GT 位姿只供评估。无 GT 可加 `--no_gt`。
+- `--confidence auto` 优先读取 manifest 的 `confidence` 或 NPZ 的 `confidence_mode`。无标记时，[0,1] 直接用作概率，全部 ≥1 且有值大于 1 时按 Omega 原始分数处理，其余按 score。显式选择 `omega` 使用 `1−1/max(conf,1)`，已在 [0,1] 的概率图保持原值。其他分数可指定 `--confidence score --score_scale 1`。缺失置信度时 auto 使用等权概率。
+- 普通场景用 16×16 双向深度共视采样，强候选每方向共视率 ≥10%、至少 8 点、夹角 ≥1.5°、基线比 ≥0.02。保留连通性补边、方向多样性和跨时间候选。每图无向总度数上限 39，`--pairs_file` 和额外回环也要满足上限。
+- RaCo 在原图上检测最多 20,000 个真实极大值，NMS 半径 3，开启亚像素定位。过滤非法点、4 px 边界及可选 `views[].mask` 的无效区域。掩码为相对场景目录的原图尺寸单通道图片，非零有效。短边划 32 格，各格按 ranker 降序轮询至最多 4,096 点。LoMa-R 使用 256 维 DeDoDe-G，描述符输入右下补齐到 14 的倍数，匹配使用补边前坐标。保留双向 softmax 乘积严格大于 0.05 的互为最佳匹配。无随机补点、每对 Top-K 截断或 1° 深度硬过滤。
+
+| 阶段 | 预设损失 | 核尺度 | 最多迭代 | 函数容差 |
+|---|---|---|---:|---:|
+| GP | Huber | 0.1 方向残差 | 100 | 1e-5 |
+| 固定旋转 BA | Cauchy | 8 原图 px | 10 | 2e-3 |
+| 完整 BA | Cauchy | 1 原图 px | 100 | 1e-5 |
+| 条件精化 | Cauchy | 1 原图 px | 100 | 1e-5 |
+
+BA 在二维残差平方范数上施加鲁棒核。删点与补全沿用 6 px@512，Merge 为 4 原图 px，最终清理为 3 px@512，保留正深度、至少三观测、双重 2° 视差与严格拓扑复查。`run.json` 的 `config` 和各阶段 `effective` 记录实际配置。失败时检查相邻的 `<输出名>.failed-*.json` 和终端异常。
+
+对照可显式选 `--features superpoint` 或 `--ba_kernels original`。每个前端先运行到 fixed，再从同一份断点分出两种核。详见[四组配置、断点恢复与 LoopMap 同帧对照](docs/mono_raco.md)。
+
 ## 环境配置
 
 ```bash
@@ -72,7 +98,7 @@ python run_ba.py --scene input/lib --intrinsics_model input/lib/sparse/1 \
 
 ### 可选匹配前端 RaCo + DeDoDe-G + LoMa-R
 
-稀疏入口默认使用 SuperPoint + LightGlue。选择 `--features raco-dedode-loma-r` 时，
+稀疏入口默认使用 SuperPoint + LightGlue。未指定预设、仅选择 `--features raco-dedode-loma-r` 时，
 RaCo 最多检测 16,384 个候选点，按短边 32 格划分网格，每格按分数排序，轮流选取最多
 8,192 个点。LoMa-R 内置的 DeDoDe-G 为这些点计算 256 维描述符，再由 LoMa-R 匹配。
 描述符网络在右边和下边补齐 14 像素的 ViT 网格，匹配和内参换算仍使用补边前的尺寸。

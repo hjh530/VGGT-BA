@@ -28,6 +28,17 @@ _BATCH = 16384
 _MIN_SQUARED_RANGE = 1e-24
 
 
+def stage_config(mode="original"):
+    """Create an independent schedule for one reconstruction."""
+    if mode not in ("original", "cauchy1"):
+        raise ValueError(f"Unknown solver schedule {mode}")
+    config = STAGES.copy()
+    if mode == "cauchy1":
+        for stage in ("full", "refine"):
+            config[stage] = ("cauchy", 1.0, *config[stage][2:])
+    return config
+
+
 def _dot(x, y):
     return np.einsum("...i,...i->...", x, y)
 
@@ -124,9 +135,11 @@ def _pycolmap_capabilities():
 class _Observations:
     """Track-major observation arrays. Stable ids index native pixel arrays."""
 
-    def __init__(self, scene, R, C, tracks, stage):
+    def __init__(self, scene, R, C, tracks, stage, *, kernel):
         self.scene = scene
         self.stage = stage
+        # Kept by subset() when rebuilding the undamped scale test.
+        self.kernel = kernel
         self.nb = len(C)
         self.width = 6 if stage in ("full", "refine") else 3
         n_views = len(scene.body)
@@ -243,7 +256,6 @@ class _Observations:
             Hpp = np.zeros((len(X), 3, 3))
             cross = np.empty((len(self.view), 3, w))
             gc, gp = np.zeros((self.nb, w)), np.zeros_like(X)
-        loss, scale = STAGES[self.stage][:2]
         cost = 0.0
         degenerate = clamped = 0
         for start in range(0, len(self.view), _BATCH):
@@ -251,7 +263,7 @@ class _Observations:
             r, Jp, Jc, near, clipped = self._residual(sel, R, C, X, jacobian)
             degenerate += near
             clamped += clipped
-            value, weight = _loss(r, loss, scale)
+            value, weight = _loss(r, *self.kernel)
             cost += value
             if jacobian:
                 p, b = self.point[sel], self.body[sel]
@@ -511,7 +523,7 @@ def _gauge(obs, R, C, X, normal):
     return free, gauge
 
 
-def solve(scene, R, C, X, tracks, stage, *, max_iter=None, memory_mb=None):
+def solve(scene, R, C, X, tracks, stage, *, config=None, max_iter=None, memory_mb=None):
     """Solve one stage, returning independent R_BW, C_B, XYZ copies and stats.
 
     No data term for previous centers, depths, motion or rotations is added.
@@ -521,7 +533,18 @@ def solve(scene, R, C, X, tracks, stage, *, max_iter=None, memory_mb=None):
     started = perf_counter()
     if stage not in STAGES:
         raise ValueError(f"Expected stage in {tuple(STAGES)}")
-    loss, scale, cap, tol = STAGES[stage]
+    schedule = STAGES if config is None else config
+    if stage not in schedule:
+        raise ValueError(f"Solver schedule missing {stage}")
+    loss, scale, cap, tol = schedule[stage]
+    if (
+        not isinstance(cap, int)
+        or cap < 1
+        or not np.isfinite([scale, tol]).all()
+        or scale <= 0
+        or tol <= 0
+    ):
+        raise ValueError(f"Invalid solver settings for {stage}")
     limit = cap if max_iter is None else min(int(max_iter), cap)
     if limit < 1:
         raise ValueError("At least one solver iteration is required")
@@ -546,7 +569,7 @@ def solve(scene, R, C, X, tracks, stage, *, max_iter=None, memory_mb=None):
     ):
         raise ValueError("Invalid poses or point arrays")
     capabilities = _pycolmap_capabilities()
-    obs = _Observations(scene, R, C, tracks, stage)
+    obs = _Observations(scene, R, C, tracks, stage, kernel=(loss, scale))
     normal = obs.linearize(R, C, X)
     free, gauge = _gauge(obs, R, C, X, normal)
     initial = cost = normal.cost

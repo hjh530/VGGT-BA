@@ -11,7 +11,7 @@ from utils.pairs import MAX_PAIRS_PER_IMAGE, generate_pairs
 import pycolmap
 
 
-def load_raco_dedode_loma_frontend(device):
+def load_raco_dedode_loma_frontend(device, *, mono_config=None):
     """RaCo grid detector with the official LoMa-R/DeDoDe-G pair."""
     import hashlib
 
@@ -19,7 +19,7 @@ def load_raco_dedode_loma_frontend(device):
     matcher_weights = Path(os.environ.get('LOMA_R_WEIGHTS',
                            str(root / 'weights/loma_dedode/loma_R.pth')))
     expected_size = 757905869
-    expected_sha256 = 'ade1379fb52143da65c36730f24b69eaa49618bb277890c6d2a0fb1630d33d67'
+    from utils.global_v2.raco_frontend import LOMA_WEIGHT_HASHES, SparseSampling
     if not matcher_weights.is_file():
         raise FileNotFoundError(f'Missing LoMa frontend weight: {matcher_weights}')
     if matcher_weights.stat().st_size != expected_size:
@@ -29,11 +29,10 @@ def load_raco_dedode_loma_frontend(device):
     raco_weights = root / 'weights/raco_aliked_lightglue/raco.pth'
     # LoMa-R constructs both DINOv2 and DaD, even when RaCo supplies all keypoints.
     expected = {
-        matcher_weights: expected_sha256,
-        raco_weights: '79f0d862bb41abedd8dda33a9b0120f4dcd619c43a90398175bad1a019192e3a',
-        checkpoints / 'dinov2_vitl14_pretrain.pth':
-            'd5383ea8f4877b2472eb973e0fd72d557c7da5d3611bd527ceeb1d7162cbf428',
-        checkpoints / 'dad.pth': '7d827844649faf5213ba97e7adb43e16b936dd3d11ab2d0fc0d602c67fae781f',
+        matcher_weights: LOMA_WEIGHT_HASHES['loma_R.pth'],
+        raco_weights: LOMA_WEIGHT_HASHES['raco.pth'],
+        checkpoints / 'dinov2_vitl14_pretrain.pth': LOMA_WEIGHT_HASHES['dinov2_vitl14_pretrain.pth'],
+        checkpoints / 'dad.pth': LOMA_WEIGHT_HASHES['dad.pth'],
     }
     for path, digest in expected.items():
         if not path.is_file():
@@ -47,13 +46,30 @@ def load_raco_dedode_loma_frontend(device):
 
     sys.path.insert(0, str(root / 'third_party/LoMa/src'))
     sys.path.insert(0, str(root / 'third_party/raco_aliked_lightglue/RaCo'))
-    from loma import LoMa, LoMaR
-    from loma.loma import filter_matches
-    from raco import RaCo
+    try:
+        from loma import LoMa, LoMaR
+        from loma.loma import filter_matches
+        from raco import RaCo
+    except ImportError as exc:
+        raise ImportError(f'RaCo / LoMa-R dependencies are missing. See README.md ({exc})') from exc
 
-    detector = RaCo(weights=str(raco_weights), max_num_keypoints=16384,
-                    sort_by_ranker=True).eval().to(device)
-    matcher = LoMa(LoMaR(weights_url=None, compile=False)).eval().to(device)
+    if mono_config is None:
+        detector = RaCo(weights=str(raco_weights), max_num_keypoints=16384,
+                        sort_by_ranker=True)
+        cfg = LoMaR(weights_url=None, compile=False)
+    else:
+        class NativeRaCo(SparseSampling, RaCo):
+            pass
+
+        detector = NativeRaCo(weights=str(raco_weights),
+                              max_num_keypoints=mono_config['max_candidates'],
+                              nms_radius=mono_config['nms_radius'],
+                              subpixel_sampling=mono_config['subpixel_sampling'],
+                              ranker=True, sort_by_ranker=False)
+        cfg = LoMaR(weights_url=None, compile=False,
+                    filter_threshold=mono_config['filter_threshold'])
+    detector = detector.eval().to(device)
+    matcher = LoMa(cfg).eval().to(device)
     state = torch.load(matcher_weights, map_location='cpu', weights_only=True)
     missing, unexpected = matcher.load_state_dict(state, strict=False)
     unexpected = [key for key in unexpected
@@ -612,9 +628,9 @@ def parse_args(argv=None):
                         help="Skip original-image RGB sampling for faster model export")
     parser.add_argument('--legacy_visual_ra', action='store_true',
                         help='Use RA on the frozen raw cache before the legacy angular gate')
-    from utils.global_v2.pipeline import options
+    from utils.global_v2.pipeline import options, resolve_profile
     options(parser)
-    args = parser.parse_args(argv)
+    args = resolve_profile(parser, parser.parse_args(argv))
     if args.sp_res <= 0 or args.memory_mb <= 0:
         parser.error('Feature limit and memory budget must be positive')
     if args.pipeline == 'global_v2':

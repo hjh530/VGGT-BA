@@ -18,10 +18,12 @@ python run_ba_dense.py --scene input/lib --sparse_model output/lib_global_v2 --o
 
 ## 可选的固定位姿深度优化
 
-已有单目 BA 模型时，可单独校正预测深度，保持相机和稀疏点不变。独立入口默认使用逐帧深度仿射。详见[网格优化、输出格式和 TUM 对照结果](docs/depth_refinement.md)。
+已有单目 BA 模型时，可单独校正预测深度，保持相机和稀疏点不变。独立入口默认使用逐帧深度仿射。第二条命令先拟合每帧的四参数保射线深度，再优化 32×32 多视图校正场。详见[四参数与网格优化、输出格式和 TUM 对照结果](docs/depth_refinement.md)。
 
 ```bash
 python -m utils.global_v2.depth_refinement --scene input/lib --sparse_model output/lib_global_v2 --method affine --output output/lib_depth
+python -m utils.global_v2.depth_refinement --scene input/lib --sparse_model output/lib_global_v2 \
+  --method joint --four_param_init --grid 32 --output output/lib_depth_four_joint
 ```
 
 ## 单目预设 mono_raco

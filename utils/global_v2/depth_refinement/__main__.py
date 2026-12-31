@@ -30,8 +30,19 @@ def parse_args(argv=None):
     parser.add_argument("--memory_mb", type=int, default=8192)
     parser.add_argument(
         "--method",
-        choices=("scale", "affine", "inverse", "grid", "joint"),
+        choices=("scale", "affine", "inverse", "four_param", "grid", "joint"),
         default="affine",
+    )
+    parser.add_argument(
+        "--four_param_init",
+        action="store_true",
+        help="Fit a ray-preserving four-parameter depth map before grid or joint",
+    )
+    parser.add_argument(
+        "--holdout_mod",
+        type=int,
+        metavar="N",
+        help="For evaluation, exclude complete tracks with point3D_id %% N == 0",
     )
     parser.add_argument(
         "--regularize", action="store_true", help="Penalize affine log depth changes"
@@ -43,6 +54,10 @@ def parse_args(argv=None):
     )
     parser.add_argument("--device", choices=("cpu", "cuda"))
     args = parser.parse_args(argv)
+    if args.holdout_mod is not None and args.holdout_mod < 2:
+        parser.error("--holdout_mod must be at least 2")
+    if args.four_param_init and args.method not in ("grid", "joint"):
+        parser.error("--four_param_init requires grid or joint")
     if args.regularize and args.method not in ("affine", "inverse"):
         parser.error("--regularize requires affine or inverse")
     if args.neighbors is not None and args.method != "joint":
@@ -65,9 +80,17 @@ def parse_args(argv=None):
 
 def optimize(args, data, summary):
     method = args.method
+    control = {}
+    if method == "four_param" or args.four_param_init:
+        fits = [view["four_param"] for view in summary["views"]]
+        control["theta"] = np.array([fit["theta"] for fit in fits])
+        control["d_ref"] = np.array([fit["d_ref"] for fit in fits], dtype=float)
+        if method == "four_param":
+            return data["base_z"], control
+        control["depth_init"] = data["base_z"]
     if method != "scale" and not len(data["anchors"]):
         raise ValueError(
-            "No valid SfM depth anchors. Use --method scale for the baseline."
+            "No valid SfM depth anchors. Use --method four_param or scale without a grid."
         )
     if method in ("affine", "inverse"):
         depth, params, status = affine.refine(
@@ -80,7 +103,6 @@ def optimize(args, data, summary):
         )
         return depth, {"affine_ab": params}
 
-    control = {}
     if method in ("grid", "joint"):
         from .grid import refine
 
@@ -96,8 +118,12 @@ def optimize(args, data, summary):
 
     depth = np.zeros_like(data["raw"], dtype=np.float32)
     for i, scale in enumerate(data["scales"]):
-        z = data["raw"][i].astype(float) * scale
-        if control:
+        z = (
+            data["base_z"][i].astype(float)
+            if "base_z" in data
+            else data["raw"][i].astype(float) * scale
+        )
+        if "log_grid" in control:
             f = torch.from_numpy(field[i]).double()[None, None]
             shift = F.interpolate(f, size=z.shape, mode="bilinear", align_corners=False)
             z *= np.exp(shift[0, 0].numpy())

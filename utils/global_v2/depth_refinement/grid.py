@@ -50,9 +50,13 @@ class _Problem:
             return torch.as_tensor(data[key], dtype=dtype, device=device)
 
         self.valid = tensor("valid")
-        self.z = torch.where(
-            self.valid.bool(), tensor("raw") * tensor("scales")[:, None, None], 0.0
+        # An explicit base is already in the sparse model's units.
+        z0 = (
+            tensor("base_z")
+            if "base_z" in data
+            else tensor("raw") * tensor("scales")[:, None, None]
         )
+        self.z = torch.where(self.valid.bool(), z0, 0.0)
         self.conf = tensor("conf")
         if (
             not torch.isfinite(self.z).all()
@@ -196,7 +200,8 @@ class _Problem:
 def refine(data, grid, joint, steps, device):
     """Return float32 log multipliers [N, grid, grid] and JSON-compatible diagnostics.
 
-    Apply the field to raw * scales after bilinear resize with align_corners=False.
+    Apply the field to base_z (default raw * scales) after bilinear resize with
+    align_corners=False.
     Input anchors are [row, u, v, camera Z, weight, point ID] in depth-grid pixels.
     """
     if grid not in (1, 16, 32) or steps < 1:

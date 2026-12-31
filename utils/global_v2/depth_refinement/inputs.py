@@ -90,13 +90,17 @@ def geometry(scene, frames, points):
     return candidates, summary
 
 
-def anchor_weights(candidates, frames, raw, valid, conf):
+def anchor_weights(candidates, frames, raw, valid, conf, *, base_z=None):
     rows, logs = [], []
     h, w = raw.shape[1:]
     for i, f in enumerate(frames):
         obs = candidates[candidates[:, 0] == i].copy()
         uv = obs[:, 1:3]
-        depth = raw[i].astype(float) * f["scale"]
+        depth = (
+            raw[i].astype(float) * f["scale"]
+            if base_z is None
+            else base_z[i].astype(float)
+        )
         base, p = sample(depth, uv), sample(conf[i], uv)
         ok = ((uv >= 0) & (uv <= [w - 1, h - 1])).all(1) & (
             sample(valid[i], uv) > 0.999
@@ -162,6 +166,40 @@ def check_sources(args, summary):
         raise ValueError("Depth refinement input files changed")
 
 
+def _training_images(images, modulus):
+    """Remove held-out tracks before scale fitting, neighbor counts and weighting."""
+    if modulus is None:
+        return images
+    if modulus < 2:
+        raise ValueError("Expected a holdout modulus of at least 2")
+    selected = {}
+    for iid, image in images.items():
+        ids = image.point3D_ids.copy()
+        ids[ids % modulus == 0] = -1
+        selected[iid] = image._replace(point3D_ids=ids)
+    return selected
+
+
+def _initial_depth(scene, frames, points, raw, valid, K, fit_four):
+    """Materialize the same calibrated float32 raster for training and export."""
+    from . import four_param
+
+    base_z = np.zeros_like(raw, dtype=np.float32)
+    fits = []
+    for row, frame in enumerate(frames):
+        z = raw[row].astype(float) * frame["scale"]
+        if fit_four:
+            obs = four_param.observations(
+                row, frame, scene, points, raw[row], valid[row]
+            )
+            z, info = four_param.solve(z, valid[row], K[row], obs)
+            fits.append(info)
+        base_z[row] = np.where(valid[row], z, 0)
+    if not np.isfinite(base_z).all() or (base_z[valid] <= 0).any():
+        raise ValueError("Invalid initial depth")
+    return base_z, fits
+
+
 def prepare(args):
     """Return dense arrays and provenance in prediction order, restricted to usable views.
 
@@ -209,7 +247,11 @@ def prepare(args):
         "frozen model and anchor arrays",
     )
     cams, images, points = model.read_checked(args.model)
-    all_frames = dense._load_frames(s, cams, images, points)
+    modulus = getattr(args, "holdout_mod", None)
+    method = getattr(args, "method", None)
+    fit_four = method == "four_param" or getattr(args, "four_param_init", False)
+    training = _training_images(images, modulus)
+    all_frames = dense._load_frames(s, cams, training, points)
     frames = sorted(
         [f for f in all_frames.values() if f["scale"] is not None],
         key=lambda f: f["index"],
@@ -270,7 +312,22 @@ def prepare(args):
         np.int64,
     ).reshape(-1, 2)
     candidates, summary = geometry(s, frames, points)
-    anchors, log = anchor_weights(candidates, frames, raw, valid, conf)
+    base_z = None
+    if fit_four or (modulus is not None and method in ("grid", "joint")):
+        base_z, fits = _initial_depth(s, frames, points, raw, valid, K, fit_four)
+    anchors, log = anchor_weights(candidates, frames, raw, valid, conf, base_z=base_z)
+    if fit_four:
+        for view, fit in zip(log, fits):
+            view["four_param"] = fit
+        summary.update(
+            four_param_init=True,
+            scale_fallbacks=sum(fit["status"] != "four_param" for fit in fits),
+        )
+    if modulus is not None:
+        summary.update(
+            holdout_mod=modulus,
+            held_out_points=sum(pid % modulus == 0 for pid in points),
+        )
     scales = np.array([f["scale"] for f in frames])
     image_names = {im.name for im in images.values()}
     summary.update(
@@ -312,6 +369,8 @@ def prepare(args):
         edges=edges,
         anchors=anchors,
     )
+    if base_z is not None:
+        data["base_z"] = base_z
     check_sources(args, summary)
     summary.update(
         seconds=time.perf_counter() - start,

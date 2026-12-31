@@ -16,6 +16,14 @@ python run_ba_dense.py --scene input/lib --sparse_model output/lib_global_v2 --o
 [TUM xyz 24 帧实测及复现命令](docs/global_v2_tum_xyz.md)列出了各阶段精度、资源用量和消融结果。
 下文的 1° 角滤、每对 500 个观测与历史结果属于旧流程。
 
+## 可选的固定位姿深度优化
+
+已有单目 BA 模型时，可单独校正预测深度，保持相机和稀疏点不变。独立入口默认使用逐帧深度仿射。详见[网格优化、输出格式和 TUM 对照结果](docs/depth_refinement.md)。
+
+```bash
+python -m utils.global_v2.depth_refinement --scene input/lib --sparse_model output/lib_global_v2 --method affine --output output/lib_depth
+```
+
 ## 单目预设 mono_raco
 
 安装下文的公开 RaCo、DeDoDe-G 和 LoMa-R 依赖及权重后，可用已有的 VGGT 或 Omega 预测运行。使用新输出目录。
